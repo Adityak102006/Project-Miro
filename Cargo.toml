@@ -1,0 +1,79 @@
+[workspace]
+resolver = "2"
+members = [
+    "xtask",
+    "crates/miro-core",
+    "crates/miro-io",
+    "crates/miro-render",
+    "crates/miro-geo",
+    "crates/miro-batch",
+    "crates/miro-store",
+    "crates/miro-viewer",
+    "crates/miro-app",
+    "crates/miro-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+# Internal crates
+miro-core = { path = "crates/miro-core" }
+miro-geo = { path = "crates/miro-geo" }
+miro-io = { path = "crates/miro-io" }
+miro-render = { path = "crates/miro-render" }
+miro-store = { path = "crates/miro-store" }
+
+# Active dependencies (planned crates live in docs/decisions.md until wired)
+anyhow = { version = "1.0", default-features = false, features = ["std"] }
+bytemuck = { version = "1.25", default-features = false, features = ["derive"] }
+clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+egui = { version = "0.38", default-features = false, features = ["default_fonts"] }
+egui-wgpu = { version = "0.38", default-features = false }
+egui-winit = { version = "0.38", default-features = false, features = ["wayland", "x11", "clipboard", "links"] }
+glam = { version = "0.34", default-features = false, features = ["std", "serde", "bytemuck"] }
+gltf = { version = "1.4", default-features = false, features = ["import", "utils", "names"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "hdr"] }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
+serde = { version = "1.0", default-features = false, features = ["std", "derive"] }
+serde_json = { version = "1.0", default-features = false, features = ["std"] }
+stl_io = { version = "0.11", default-features = false }
+thiserror = { version = "2.0", default-features = false, features = ["std"] }
+tobj = { version = "4.0", default-features = false }
+toml = { version = "1.2", default-features = false, features = ["parse", "display", "serde"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "env-filter"] }
+wgpu = { version = "30.0", default-features = false, features = ["std", "wgsl", "vulkan", "dx12"] }
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen", "wayland-csd-adwaita-crossfont", "x11"] }
+zip = { version = "9.9", default-features = false, features = ["deflate"] }
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+rust_2018_idioms = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+# Lean profiles tuned for fast iteration and small target directories.
+[profile.dev]
+debug = "line-tables-only"
+incremental = true
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = 0
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+[profile.release-fast]
+inherits = "release"
+lto = false
+codegen-units = 16

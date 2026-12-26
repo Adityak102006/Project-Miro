@@ -1,0 +1,14 @@
+[package]
+name = "miro-geo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+glam.workspace = true
+miro-core.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,42 @@
+[package]
+name = "miro-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "miro"
+path = "src/main.rs"
+
+[features]
+default = []
+threedm = []
+tryon = []
+video = []
+pathtrace = []
+exr = []
+encryption = []
+lan-share = []
+
+[dependencies]
+anyhow.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+egui-winit.workspace = true
+glam.workspace = true
+image.workspace = true
+miro-core.workspace = true
+miro-geo.workspace = true
+miro-io.workspace = true
+miro-render.workspace = true
+miro-store.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+
+[lints]
+workspace = true

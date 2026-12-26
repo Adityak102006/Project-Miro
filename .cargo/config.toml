@@ -1,0 +1,19 @@
+[alias]
+xtask = "run --package xtask --"
+
+[build]
+# Single shared target directory outside the source tree so branches/worktrees
+# never duplicate multi-GB build artifacts.
+# Override on Windows if desired with CARGO_TARGET_DIR=D:/cargo-targets/miro
+target-dir = "../miro-target"
+
+# Optional compile cache (opt-in, never required):
+# rustc-wrapper = "sccache"
+# Cap cache size via env: SCCACHE_CACHE_SIZE="10G"
+
+# Fast linker (verified ld.lld exists on this Linux host; uncomment on Windows after checking rust-lld.exe)
+# [target.x86_64-pc-windows-msvc]
+# linker = "rust-lld.exe"
+
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-fuse-ld=lld"]

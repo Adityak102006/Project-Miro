@@ -1,0 +1,45 @@
+# cargo-deny v2 configuration for Miro.
+# Run via `cargo xtask deps-check` or `cargo deny check`.
+
+[advisories]
+version = 2
+yanked = "warn"
+unmaintained = "workspace"
+unsound = "all"
+ignore = []
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+deny = [
+    { crate = "openssl", reason = "Avoid heavy native OpenSSL; Miro is offline-first." },
+    { crate = "openssl-sys", reason = "Avoid heavy native OpenSSL; Miro is offline-first." },
+]
+skip = []
+
+[licenses]
+version = 2
+confidence-threshold = 0.90
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unlicense",
+    "CC0-1.0",
+    "Unicode-3.0",
+    "BSL-1.0",
+    "MPL-2.0",
+]
+include-dev = true
+include-build = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

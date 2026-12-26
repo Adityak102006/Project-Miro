@@ -1,0 +1,23 @@
+[package]
+name = "miro-io"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+default = []
+threedm = []
+
+[dependencies]
+glam.workspace = true
+gltf.workspace = true
+miro-core.workspace = true
+serde_json.workspace = true
+stl_io.workspace = true
+thiserror.workspace = true
+tobj.workspace = true
+
+[lints]
+workspace = true
