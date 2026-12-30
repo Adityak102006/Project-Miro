@@ -1474,6 +1474,7 @@ dependencies = [
  "egui-winit",
  "glam",
  "image",
+ "miro-batch",
  "miro-core",
  "miro-geo",
  "miro-io",
@@ -1490,7 +1491,13 @@ dependencies = [
 name = "miro-batch"
 version = "0.1.0"
 dependencies = [
+ "image",
  "miro-core",
+ "miro-geo",
+ "miro-io",
+ "miro-render",
+ "serde",
+ "serde_json",
  "thiserror 2.0.24",
 ]
 
@@ -1500,6 +1507,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "miro-batch",
+ "serde_json",
 ]
 
 [[package]]
@@ -1518,6 +1527,8 @@ version = "0.1.0"
 dependencies = [
  "glam",
  "miro-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1539,6 +1550,7 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "glam",
+ "image",
  "miro-core",
  "thiserror 2.0.24",
  "wgpu",
@@ -1562,7 +1574,11 @@ name = "miro-viewer"
 version = "0.1.0"
 dependencies = [
  "miro-core",
+ "miro-io",
  "miro-render",
+ "serde_json",
+ "wgpu",
+ "winit",
 ]
 
 [[package]]

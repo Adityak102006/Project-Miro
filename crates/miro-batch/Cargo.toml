@@ -11,7 +11,13 @@ default = []
 video = []
 
 [dependencies]
+image.workspace = true
 miro-core.workspace = true
+miro-geo.workspace = true
+miro-io.workspace = true
+miro-render.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 
 [lints]

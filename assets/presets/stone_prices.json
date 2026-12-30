@@ -1,0 +1,20 @@
+{
+  "metal_usd_per_g": {
+    "yellow_gold_18k": 72.0,
+    "rose_gold_18k": 71.0,
+    "white_gold_18k": 74.0,
+    "platinum_950": 34.0,
+    "silver_925": 1.2,
+    "oxidized_rhodium": 48.0
+  },
+  "stone_usd_per_ct": {
+    "diamond": 4800.0,
+    "ruby": 2200.0,
+    "sapphire": 1800.0,
+    "emerald": 2600.0,
+    "amethyst": 85.0,
+    "morganite": 240.0,
+    "citrine": 65.0
+  },
+  "labor_usd": 180.0
+}

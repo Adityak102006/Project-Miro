@@ -178,6 +178,20 @@ pub fn find_default_preset(id: &str) -> Option<MaterialPreset> {
         .find(|p| p.id == id)
 }
 
+/// Find a preset by id inside custom preset lists, falling back to built-in defaults.
+pub fn find_preset(
+    id: &str,
+    metals: &[MaterialPreset],
+    gems: &[MaterialPreset],
+) -> Option<MaterialPreset> {
+    metals
+        .iter()
+        .chain(gems.iter())
+        .find(|p| p.id == id)
+        .cloned()
+        .or_else(|| find_default_preset(id))
+}
+
 /// Roughness multiplier/floor representing a surface finish treatment.
 pub fn effective_roughness(base_roughness: f32, finish: MetalFinish) -> f32 {
     match finish {

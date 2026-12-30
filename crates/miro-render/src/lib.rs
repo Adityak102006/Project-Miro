@@ -4,6 +4,7 @@ pub mod env;
 mod shaders;
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
@@ -42,10 +43,12 @@ struct GpuVertex {
 struct FrameUniforms {
     view_proj: [[f32; 4]; 4],
     inv_view_proj: [[f32; 4]; 4],
+    light_view_proj: [[f32; 4]; 4],
     camera_pos: [f32; 4],
     env_params: [f32; 4],
     bg_color: [f32; 4],
     floor_color: [f32; 4],
+    shadow_extents: [f32; 4],
 }
 
 #[repr(C)]
@@ -62,6 +65,24 @@ struct AccumUniforms {
     blend: f32,
     _pad: [f32; 3],
 }
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PostUniforms {
+    texel_size: [f32; 2],
+    bloom_enabled: f32,
+    exposure: f32,
+    ssao_params: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct DepthUniforms {
+    view_proj: [[f32; 4]; 4],
+}
+
+const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const SHADOW_MAP_SIZE: u32 = 2048;
 
 /// Runtime info reported in the performance readout.
 #[derive(Debug, Clone)]
@@ -106,9 +127,11 @@ struct RenderTargets {
     sample_count: u32,
     msaa_view: Option<wgpu::TextureView>,
     depth_view: wgpu::TextureView,
+    ssao_depth_view: wgpu::TextureView,
     current_view: wgpu::TextureView,
-    accum_textures: [wgpu::Texture; 2],
     accum_views: [wgpu::TextureView; 2],
+    display_texture: wgpu::Texture,
+    display_view: wgpu::TextureView,
     accum_write_idx: usize,
 }
 
@@ -128,6 +151,7 @@ pub struct MiroRenderer {
     frame_bgl: wgpu::BindGroupLayout,
     mat_bgl: wgpu::BindGroupLayout,
     accum_bgl: wgpu::BindGroupLayout,
+    post_bgl: wgpu::BindGroupLayout,
 
     frame_buf: wgpu::Buffer,
     env_sampler: wgpu::Sampler,
@@ -135,15 +159,33 @@ pub struct MiroRenderer {
     frame_bg: wgpu::BindGroup,
 
     accum_buf: wgpu::Buffer,
+    accum_shader: wgpu::ShaderModule,
     accum_pipeline: wgpu::RenderPipeline,
+    post_buf: wgpu::Buffer,
+    post_pipeline: wgpu::RenderPipeline,
+    shadow_view: wgpu::TextureView,
+    shadow_sampler: wgpu::Sampler,
+    shadow_buf: wgpu::Buffer,
+    ssao_depth_buf: wgpu::Buffer,
+    shadow_bg: wgpu::BindGroup,
+    ssao_depth_bg: wgpu::BindGroup,
+    depth_pipeline: wgpu::RenderPipeline,
+    present_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
 
     scene_shader: wgpu::ShaderModule,
     pipelines: HashMap<u32, (wgpu::RenderPipeline, wgpu::RenderPipeline)>,
     env_cache: HashMap<StudioPreset, CachedEnv>,
+    custom_env: Option<CachedEnv>,
+    env_cache_dir: Option<PathBuf>,
     active_env: StudioPreset,
+    use_custom_env: bool,
 
     meshes: Vec<GpuMesh>,
+    shadow_extents: [f32; 2],
+    light_view_proj: Mat4,
+    shadow_dirty: bool,
     targets: Option<RenderTargets>,
+    export_targets: Option<RenderTargets>,
     accum_samples: u32,
     last_draw_calls: usize,
 }
@@ -181,6 +223,22 @@ impl MiroRenderer {
                     binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                     count: None,
                 },
             ],
@@ -247,10 +305,12 @@ impl MiroRenderer {
             contents: bytemuck::bytes_of(&FrameUniforms {
                 view_proj: Mat4::IDENTITY.to_cols_array_2d(),
                 inv_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+                light_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
                 camera_pos: [0.0, 12.0, 50.0, 1.0],
                 env_params: [1.0, 0.0, 0.0, (env::ENV_MIP_COUNT - 1) as f32],
                 bg_color: [0.04, 0.045, 0.055, 1.0],
                 floor_color: [0.06, 0.064, 0.072, 1.0],
+                shadow_extents: [10.0, 4.0, 1.0, 0.0],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -308,6 +368,92 @@ impl MiroRenderer {
                 module: &accum_shader,
                 entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
+                    format: HDR_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let post_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("miro_post_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let post_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("miro_post_buf"),
+            contents: bytemuck::bytes_of(&PostUniforms {
+                texel_size: [1.0 / 1280.0, 1.0 / 720.0],
+                bloom_enabled: 1.0,
+                exposure: 1.08,
+                ssao_params: [1.0, 0.5, 400.0, 0.42],
+            }),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let post_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("miro_post_shader"),
+            source: wgpu::ShaderSource::Wgsl(shaders::POST_SHADER.into()),
+        });
+        let post_pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("miro_post_pl_layout"),
+            bind_group_layouts: &[Some(&post_bgl)],
+            immediate_size: 0,
+        });
+        let post_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("miro_post_pipeline"),
+            layout: Some(&post_pl_layout),
+            vertex: wgpu::VertexState {
+                module: &post_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &post_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
                     format: wgpu::TextureFormat::Rgba8Unorm,
                     blend: None,
                     write_mask: wgpu::ColorWrites::ALL,
@@ -321,10 +467,133 @@ impl MiroRenderer {
             cache: None,
         });
 
+        let shadow_view = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("miro_shadow_map"),
+                size: wgpu::Extent3d {
+                    width: SHADOW_MAP_SIZE,
+                    height: SHADOW_MAP_SIZE,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Depth32Float,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&wgpu::TextureViewDescriptor::default());
+
+        let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("miro_shadow_sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+
+        let depth_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("miro_depth_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let shadow_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("miro_shadow_buf"),
+            contents: bytemuck::bytes_of(&DepthUniforms {
+                view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            }),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let ssao_depth_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("miro_ssao_depth_buf"),
+            contents: bytemuck::bytes_of(&DepthUniforms {
+                view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            }),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let shadow_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("miro_shadow_bg"),
+            layout: &depth_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: shadow_buf.as_entire_binding(),
+            }],
+        });
+        let ssao_depth_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("miro_ssao_depth_bg"),
+            layout: &depth_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: ssao_depth_buf.as_entire_binding(),
+            }],
+        });
+        let depth_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("miro_depth_shader"),
+            source: wgpu::ShaderSource::Wgsl(shaders::DEPTH_SHADER.into()),
+        });
+        let depth_pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("miro_depth_pl_layout"),
+            bind_group_layouts: &[Some(&depth_bgl)],
+            immediate_size: 0,
+        });
+        let depth_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("miro_depth_pipeline"),
+            layout: Some(&depth_pl_layout),
+            vertex: wgpu::VertexState {
+                module: &depth_shader,
+                entry_point: Some("vs_depth"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<GpuVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3],
+                })],
+                compilation_options: Default::default(),
+            },
+            fragment: None,
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: Some(wgpu::Face::Back),
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState {
+                    constant: 2,
+                    slope_scale: 1.5,
+                    clamp: 0.0,
+                },
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
         let mut env_cache = HashMap::new();
         let active_env = StudioPreset::Softbox;
-        let cached = upload_cubemap(&device, &queue, active_env);
-        let frame_bg = create_frame_bg(&device, &frame_bgl, &frame_buf, &cached.view, &env_sampler);
+        let cached = upload_cubemap(&device, &queue, env::generate_studio_cubemap(active_env));
+        let frame_bg = create_frame_bg(
+            &device,
+            &frame_bgl,
+            &frame_buf,
+            &cached.view,
+            &env_sampler,
+            &shadow_view,
+            &shadow_sampler,
+        );
         env_cache.insert(active_env, cached);
 
         Self {
@@ -334,18 +603,37 @@ impl MiroRenderer {
             frame_bgl,
             mat_bgl,
             accum_bgl,
+            post_bgl,
             frame_buf,
             env_sampler,
             linear_sampler,
             frame_bg,
             accum_buf,
+            accum_shader,
             accum_pipeline,
+            post_buf,
+            post_pipeline,
+            shadow_view,
+            shadow_sampler,
+            shadow_buf,
+            ssao_depth_buf,
+            shadow_bg,
+            ssao_depth_bg,
+            depth_pipeline,
+            present_pipelines: HashMap::new(),
             scene_shader,
             pipelines: HashMap::new(),
             env_cache,
+            custom_env: None,
+            env_cache_dir: None,
             active_env,
+            use_custom_env: false,
             meshes: Vec::new(),
+            shadow_extents: [10.0, 4.0],
+            light_view_proj: Mat4::IDENTITY,
+            shadow_dirty: true,
             targets: None,
+            export_targets: None,
             accum_samples: 0,
             last_draw_calls: 0,
         }
@@ -390,8 +678,45 @@ impl MiroRenderer {
         self.last_draw_calls
     }
 
+    pub fn set_env_cache_dir(&mut self, dir: PathBuf) {
+        self.env_cache_dir = Some(dir);
+    }
+
+    /// Load an external equirectangular `.hdr` environment map onto the GPU.
+    pub fn load_hdri(&mut self, path: &Path) -> Result<(), RenderError> {
+        let cube = env::generate_cubemap_from_hdr(path).map_err(RenderError::Message)?;
+        let cached = upload_cubemap(&self.device, &self.queue, cube);
+        self.frame_bg = create_frame_bg(
+            &self.device,
+            &self.frame_bgl,
+            &self.frame_buf,
+            &cached.view,
+            &self.env_sampler,
+            &self.shadow_view,
+            &self.shadow_sampler,
+        );
+        self.custom_env = Some(cached);
+        self.use_custom_env = true;
+        self.reset_accumulation();
+        Ok(())
+    }
+
+    /// Clear any custom HDRI and return to procedural studio presets.
+    pub fn clear_custom_hdri(&mut self) {
+        if self.use_custom_env {
+            self.use_custom_env = false;
+            self.custom_env = None;
+            let preset = self.active_env;
+            self.ensure_env(preset);
+        }
+    }
+
     pub fn set_scene(&mut self, scene: &Scene) {
         self.meshes.clear();
+        let sz = scene.bounds_mm.size();
+        self.shadow_extents = [(sz.x * 0.55).max(2.5), (sz.z * 0.55).max(2.5)];
+        self.light_view_proj = compute_light_view_proj(scene.bounds_mm);
+        self.shadow_dirty = true;
         let default_metal = find_default_preset("yellow_gold_18k").expect("default metal");
         let default_gem = find_default_preset("diamond").expect("default gem");
 
@@ -466,11 +791,28 @@ impl MiroRenderer {
     }
 
     fn ensure_env(&mut self, preset: StudioPreset) {
+        if self.use_custom_env && self.custom_env.is_some() {
+            return;
+        }
         if self.active_env == preset && self.env_cache.contains_key(&preset) {
             return;
         }
         if !self.env_cache.contains_key(&preset) {
-            let cached = upload_cubemap(&self.device, &self.queue, preset);
+            let cache_path = self
+                .env_cache_dir
+                .as_ref()
+                .map(|d| d.join(format!("env_{}.bin", preset.id())));
+            let cube = cache_path
+                .as_deref()
+                .and_then(|p| env::load_cubemap_cache(p, preset))
+                .unwrap_or_else(|| {
+                    let generated = env::generate_studio_cubemap(preset);
+                    if let Some(p) = cache_path.as_deref() {
+                        let _ = env::save_cubemap_cache(p, &generated);
+                    }
+                    generated
+                });
+            let cached = upload_cubemap(&self.device, &self.queue, cube);
             self.env_cache.insert(preset, cached);
         }
         let cached = &self.env_cache[&preset];
@@ -480,6 +822,8 @@ impl MiroRenderer {
             &self.frame_buf,
             &cached.view,
             &self.env_sampler,
+            &self.shadow_view,
+            &self.shadow_sampler,
         );
         self.active_env = preset;
         self.reset_accumulation();
@@ -523,7 +867,7 @@ impl MiroRenderer {
                     module: &self.scene_shader,
                     entry_point: Some("fs_main"),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        format: HDR_FORMAT,
                         blend: None,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
@@ -565,7 +909,7 @@ impl MiroRenderer {
                     module: &self.scene_shader,
                     entry_point: Some("fs_bg"),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        format: HDR_FORMAT,
                         blend: None,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
@@ -592,18 +936,40 @@ impl MiroRenderer {
     }
 
     fn ensure_targets(&mut self, width: u32, height: u32, sample_count: u32) -> bool {
+        let recreated = Self::ensure_target_slot(
+            &self.device,
+            &mut self.targets,
+            width,
+            height,
+            sample_count,
+            "miro",
+        );
+        if recreated {
+            self.accum_samples = 0;
+        }
+        recreated
+    }
+
+    fn ensure_target_slot(
+        device: &wgpu::Device,
+        slot: &mut Option<RenderTargets>,
+        width: u32,
+        height: u32,
+        sample_count: u32,
+        prefix: &str,
+    ) -> bool {
         let w = width.clamp(64, 4096);
         let h = height.clamp(64, 4096);
-        if let Some(t) = &self.targets {
+        if let Some(t) = slot.as_ref() {
             if t.width == w && t.height == h && t.sample_count == sample_count {
                 return false;
             }
         }
         let msaa_view = if sample_count > 1 {
             Some(
-                self.device
+                device
                     .create_texture(&wgpu::TextureDescriptor {
-                        label: Some("miro_msaa_color"),
+                        label: Some(&format!("{prefix}_msaa_color")),
                         size: wgpu::Extent3d {
                             width: w,
                             height: h,
@@ -612,7 +978,7 @@ impl MiroRenderer {
                         mip_level_count: 1,
                         sample_count,
                         dimension: wgpu::TextureDimension::D2,
-                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        format: HDR_FORMAT,
                         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                         view_formats: &[],
                     })
@@ -622,10 +988,9 @@ impl MiroRenderer {
             None
         };
 
-        let depth_view = self
-            .device
+        let depth_view = device
             .create_texture(&wgpu::TextureDescriptor {
-                label: Some("miro_depth"),
+                label: Some(&format!("{prefix}_depth")),
                 size: wgpu::Extent3d {
                     width: w,
                     height: h,
@@ -640,10 +1005,9 @@ impl MiroRenderer {
             })
             .create_view(&wgpu::TextureViewDescriptor::default());
 
-        let current_view = self
-            .device
+        let ssao_depth_view = device
             .create_texture(&wgpu::TextureDescriptor {
-                label: Some("miro_current_color"),
+                label: Some(&format!("{prefix}_ssao_depth")),
                 size: wgpu::Extent3d {
                     width: w,
                     height: h,
@@ -652,7 +1016,25 @@ impl MiroRenderer {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
+                format: wgpu::TextureFormat::Depth32Float,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&wgpu::TextureViewDescriptor::default());
+
+        let current_view = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some(&format!("{prefix}_current_color")),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: HDR_FORMAT,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
@@ -660,8 +1042,8 @@ impl MiroRenderer {
             .create_view(&wgpu::TextureViewDescriptor::default());
 
         let make_accum = |idx: usize| {
-            self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(&format!("miro_accum_{idx}")),
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(&format!("{prefix}_accum_{idx}")),
                 size: wgpu::Extent3d {
                     width: w,
                     height: h,
@@ -670,10 +1052,9 @@ impl MiroRenderer {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
+                format: HDR_FORMAT,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_SRC,
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             })
         };
@@ -682,19 +1063,169 @@ impl MiroRenderer {
         let v0 = t0.create_view(&wgpu::TextureViewDescriptor::default());
         let v1 = t1.create_view(&wgpu::TextureViewDescriptor::default());
 
-        self.targets = Some(RenderTargets {
+        let display_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(&format!("{prefix}_display")),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let display_view = display_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        *slot = Some(RenderTargets {
             width: w,
             height: h,
             sample_count,
             msaa_view,
             depth_view,
+            ssao_depth_view,
             current_view,
-            accum_textures: [t0, t1],
             accum_views: [v0, v1],
+            display_texture,
+            display_view,
             accum_write_idx: 0,
         });
-        self.accum_samples = 0;
         true
+    }
+
+    /// Render the live viewport and blit its latest accumulated image straight to a swapchain view.
+    /// Used by the lightweight standalone `miro-viewer` binary without `egui`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_to_surface(
+        &mut self,
+        surface_view: &wgpu::TextureView,
+        surface_format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        camera: &CameraState,
+        env: &EnvironmentSettings,
+        quality: QualityLevel,
+    ) {
+        self.ensure_env(env.preset);
+        let sample_count = quality.msaa_samples();
+        self.ensure_pipelines(sample_count);
+        self.ensure_targets(width, height, sample_count);
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("miro_surface_encoder"),
+            });
+        if self.accum_samples < quality.max_accumulation_samples() {
+            self.encode_frame_into(
+                &mut encoder,
+                false,
+                self.accum_samples,
+                camera,
+                env,
+                quality,
+                false,
+                None,
+                (width, height),
+            );
+            self.accum_samples += 1;
+        }
+
+        if !self.present_pipelines.contains_key(&surface_format) {
+            let layout = self
+                .device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("miro_present_pl_layout"),
+                    bind_group_layouts: &[Some(&self.accum_bgl)],
+                    immediate_size: 0,
+                });
+            let pipe = self
+                .device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("miro_present_pipeline"),
+                    layout: Some(&layout),
+                    vertex: wgpu::VertexState {
+                        module: &self.accum_shader,
+                        entry_point: Some("vs_main"),
+                        buffers: &[],
+                        compilation_options: Default::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &self.accum_shader,
+                        entry_point: Some("fs_main"),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: surface_format,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: Default::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                });
+            self.present_pipelines.insert(surface_format, pipe);
+        }
+
+        let t = self.targets.as_ref().expect("targets initialized");
+        self.queue.write_buffer(
+            &self.accum_buf,
+            0,
+            bytemuck::bytes_of(&AccumUniforms {
+                blend: 1.0,
+                _pad: [0.0; 3],
+            }),
+        );
+        let blit_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("miro_present_bg"),
+            layout: &self.accum_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.accum_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&t.display_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&t.display_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                },
+            ],
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("miro_present_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: surface_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.present_pipelines[&surface_format]);
+            pass.set_bind_group(0, &blit_bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        self.queue.submit(Some(encoder.finish()));
     }
 
     /// Render a frame (or accumulate one additional idle sample) and return both
@@ -720,40 +1251,49 @@ impl MiroRenderer {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("miro_viewport_encoder"),
                 });
-            self.encode_frame(&mut encoder, camera, env, quality);
+            self.encode_frame_into(
+                &mut encoder,
+                false,
+                self.accum_samples,
+                camera,
+                env,
+                quality,
+                false,
+                None,
+                (width, height),
+            );
+            self.accum_samples += 1;
             self.queue.submit(Some(encoder.finish()));
         }
 
         let t = self.targets.as_ref().expect("targets initialized");
-        ([&t.accum_views[0], &t.accum_views[1]], t.accum_write_idx, recreated)
+        ([&t.display_view, &t.display_view], 0, recreated)
     }
 
-    fn encode_frame(
+    #[allow(clippy::too_many_arguments)]
+    fn encode_frame_into(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
-        camera: &CameraState,
-        env: &EnvironmentSettings,
-        quality: QualityLevel,
-    ) {
-        self.encode_frame_ext(encoder, camera, env, quality, false, None);
-    }
-
-    fn encode_frame_ext(
-        &mut self,
-        encoder: &mut wgpu::CommandEncoder,
+        use_export_targets: bool,
+        sample_index: u32,
         camera: &CameraState,
         env: &EnvironmentSettings,
         quality: QualityLevel,
         transparent_bg: bool,
         proj_override: Option<Mat4>,
+        full_dims: (u32, u32),
     ) {
-        let t = self.targets.as_ref().expect("targets initialized");
+        let t = if use_export_targets {
+            self.export_targets.as_ref().expect("export targets initialized")
+        } else {
+            self.targets.as_ref().expect("targets initialized")
+        };
         let aspect = (t.width as f32) / (t.height as f32).max(1.0);
         let mut proj = proj_override.unwrap_or_else(|| camera.proj_matrix(aspect));
 
-        if self.accum_samples > 0 && quality.max_accumulation_samples() > 1 {
-            let jx = (halton(self.accum_samples + 1, 2) - 0.5) * 1.4 / (t.width as f32);
-            let jy = (halton(self.accum_samples + 1, 3) - 0.5) * 1.4 / (t.height as f32);
+        if sample_index > 0 && quality.max_accumulation_samples() > 1 {
+            let jx = (halton(sample_index + 1, 2) - 0.5) * 1.4 / (full_dims.0.max(1) as f32);
+            let jy = (halton(sample_index + 1, 3) - 0.5) * 1.4 / (full_dims.1.max(1) as f32);
             proj.col_mut(2).x += jx;
             proj.col_mut(2).y += jy;
         }
@@ -762,11 +1302,16 @@ impl MiroRenderer {
         let inv_vp = vp.inverse();
         let eye = camera.eye();
         let rot = env.rotation_deg.to_radians();
-        let cached_env = &self.env_cache[&self.active_env];
+        let cached_env = if self.use_custom_env {
+            self.custom_env.as_ref().unwrap_or(&self.env_cache[&self.active_env])
+        } else {
+            &self.env_cache[&self.active_env]
+        };
 
         let frame_u = FrameUniforms {
             view_proj: vp.to_cols_array_2d(),
             inv_view_proj: inv_vp.to_cols_array_2d(),
+            light_view_proj: self.light_view_proj.to_cols_array_2d(),
             camera_pos: Vec4::from((eye, env.intensity)).to_array(),
             env_params: [
                 rot.cos(),
@@ -786,9 +1331,83 @@ impl MiroRenderer {
                 cached_env.floor_color[2],
                 if quality.high_quality_gem() { 1.0 } else { 0.0 },
             ],
+            shadow_extents: [
+                self.shadow_extents[0],
+                self.shadow_extents[1],
+                if quality.high_quality_gem() { 1.0 } else { 0.0 },
+                0.0,
+            ],
         };
         self.queue
             .write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&frame_u));
+
+        // 1. Directional shadow map pass (2048x2048 Depth32Float, runs once per scene change).
+        if self.shadow_dirty && quality.high_quality_gem() {
+            self.queue.write_buffer(
+                &self.shadow_buf,
+                0,
+                bytemuck::bytes_of(&DepthUniforms {
+                    view_proj: self.light_view_proj.to_cols_array_2d(),
+                }),
+            );
+            let mut spass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("miro_shadow_pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.shadow_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            spass.set_pipeline(&self.depth_pipeline);
+            spass.set_bind_group(0, &self.shadow_bg, &[]);
+            for mesh in &self.meshes {
+                spass.set_vertex_buffer(0, mesh.vertex_buf.slice(..));
+                spass.set_index_buffer(mesh.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+                spass.draw_indexed(0..mesh.index_count, 0, 0..1);
+            }
+            self.shadow_dirty = false;
+        }
+
+        // 2. Non-MSAA 1x camera depth prepass for clean SSAO across MSAA 1x/2x/4x.
+        let use_ssao = quality.high_quality_gem() && !transparent_bg;
+        if use_ssao {
+            self.queue.write_buffer(
+                &self.ssao_depth_buf,
+                0,
+                bytemuck::bytes_of(&DepthUniforms {
+                    view_proj: vp.to_cols_array_2d(),
+                }),
+            );
+            let mut dpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("miro_ssao_depth_pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &t.ssao_depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            dpass.set_pipeline(&self.depth_pipeline);
+            dpass.set_bind_group(0, &self.ssao_depth_bg, &[]);
+            for mesh in &self.meshes {
+                dpass.set_vertex_buffer(0, mesh.vertex_buf.slice(..));
+                dpass.set_index_buffer(mesh.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+                dpass.draw_indexed(0..mesh.index_count, 0, 0..1);
+            }
+        }
 
         let (scene_pipe, bg_pipe) = &self.pipelines[&t.sample_count];
         let (color_view, resolve_target) = match &t.msaa_view {
@@ -833,11 +1452,13 @@ impl MiroRenderer {
                 pass.draw_indexed(0..mesh.index_count, 0, 0..1);
             }
         }
-        self.last_draw_calls = 1 + self.meshes.len();
+        if !use_export_targets {
+            self.last_draw_calls = 1 + self.meshes.len();
+        }
 
         let prev_idx = t.accum_write_idx;
         let next_idx = 1 - prev_idx;
-        let next_samples = self.accum_samples + 1;
+        let next_samples = sample_index + 1;
         let blend = if next_samples <= 1 {
             1.0
         } else {
@@ -897,10 +1518,81 @@ impl MiroRenderer {
             pass.draw(0..3, 0..1);
         }
 
-        if let Some(targets) = self.targets.as_mut() {
+        let target_mut = if use_export_targets {
+            self.export_targets.as_mut()
+        } else {
+            self.targets.as_mut()
+        };
+        if let Some(targets) = target_mut {
             targets.accum_write_idx = next_idx;
         }
-        self.accum_samples = next_samples;
+
+        // Post-process accumulated linear HDR into sRGB display texture (bloom, glints, ACES, dither)
+        let t_post = if use_export_targets {
+            self.export_targets.as_ref().expect("export targets initialized")
+        } else {
+            self.targets.as_ref().expect("targets initialized")
+        };
+        let near_z = (camera.distance * 0.01).clamp(0.1, 2.0);
+        let far_z = (camera.distance * 25.0).max(400.0);
+        self.queue.write_buffer(
+            &self.post_buf,
+            0,
+            bytemuck::bytes_of(&PostUniforms {
+                texel_size: [1.0 / (t_post.width.max(1) as f32), 1.0 / (t_post.height.max(1) as f32)],
+                bloom_enabled: if quality.high_quality_gem() && !transparent_bg { 1.0 } else { 0.0 },
+                exposure: 1.08,
+                ssao_params: [
+                    if use_ssao { 1.0 } else { 0.0 },
+                    near_z,
+                    far_z,
+                    0.42,
+                ],
+            }),
+        );
+        let post_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("miro_post_bg"),
+            layout: &self.post_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.post_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&t_post.accum_views[next_idx]),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&t_post.ssao_depth_view),
+                },
+            ],
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("miro_post_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &t_post.display_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.post_pipeline);
+            pass.set_bind_group(0, &post_bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
     }
 
     /// Render the current scene headlessly to RGBA8 bytes (sRGB-encoded).
@@ -917,6 +1609,7 @@ impl MiroRenderer {
     }
 
     /// Render the current scene headlessly with optional transparent background.
+    /// Uses dedicated offscreen export targets so the live viewport is never disturbed.
     /// Automatically tiles resolutions above 2048 px on either axis to keep VRAM flat.
     #[allow(clippy::too_many_arguments)]
     pub fn render_to_rgba_ext(
@@ -940,6 +1633,7 @@ impl MiroRenderer {
                 samples,
                 transparent_bg,
                 None,
+                (width, height),
             );
         }
 
@@ -961,6 +1655,7 @@ impl MiroRenderer {
                     samples,
                     transparent_bg,
                     Some(tile_proj),
+                    (width, height),
                 )?;
                 for row in 0..th {
                     let src = (row * tw * 4) as usize;
@@ -986,23 +1681,40 @@ impl MiroRenderer {
         samples: u32,
         transparent_bg: bool,
         proj_override: Option<Mat4>,
+        full_dims: (u32, u32),
     ) -> Result<Vec<u8>, RenderError> {
-        self.reset_accumulation();
         self.ensure_env(env.preset);
         let sample_count = quality.msaa_samples();
         self.ensure_pipelines(sample_count);
-        self.ensure_targets(width, height, sample_count);
+        Self::ensure_target_slot(
+            &self.device,
+            &mut self.export_targets,
+            width,
+            height,
+            sample_count,
+            "miro_export",
+        );
         let target_samples = samples.max(1);
-        for _ in 0..target_samples {
+        for si in 0..target_samples {
             let mut encoder = self
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("miro_tile_encoder"),
                 });
-            self.encode_frame_ext(&mut encoder, camera, env, quality, transparent_bg, proj_override);
+            self.encode_frame_into(
+                &mut encoder,
+                true,
+                si,
+                camera,
+                env,
+                quality,
+                transparent_bg,
+                proj_override,
+                full_dims,
+            );
             self.queue.submit(Some(encoder.finish()));
         }
-        let t = self.targets.as_ref().expect("targets initialized");
+        let t = self.export_targets.as_ref().expect("export targets initialized");
         let w = t.width;
         let h = t.height;
         let unpadded_bpr = w * 4;
@@ -1023,7 +1735,7 @@ impl MiroRenderer {
             });
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
-                texture: &t.accum_textures[t.accum_write_idx],
+                texture: &t.display_texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -1102,11 +1814,10 @@ fn build_material_uniform(preset: &MaterialPreset, selected: bool) -> MaterialUn
 fn upload_cubemap(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    preset: StudioPreset,
+    generated: env::GeneratedCubemap,
 ) -> CachedEnv {
-    let generated = env::generate_studio_cubemap(preset);
     let tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some(&format!("miro_env_{}", preset.id())),
+        label: Some(&format!("miro_env_{}", generated.preset.id())),
         size: wgpu::Extent3d {
             width: generated.base_size,
             height: generated.base_size,
@@ -1161,12 +1872,32 @@ fn upload_cubemap(
     }
 }
 
+fn compute_light_view_proj(bounds: miro_core::BoundsMm) -> Mat4 {
+    let center = bounds.center();
+    let radius = (bounds.size().length() * 0.5).max(12.0);
+    let extent = radius * 1.65;
+    let light_dir = glam::Vec3::new(-0.50, 0.78, 0.42).normalize();
+    let eye = center + light_dir * (radius * 3.5);
+    let view = glam::camera::rh::view::look_at_mat4(eye, center, glam::Vec3::Y);
+    let proj = glam::camera::rh::proj::directx::orthographic(
+        -extent,
+        extent,
+        -extent,
+        extent,
+        0.5,
+        radius * 8.0,
+    );
+    proj * view
+}
+
 fn create_frame_bg(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     frame_buf: &wgpu::Buffer,
     env_view: &wgpu::TextureView,
     env_sampler: &wgpu::Sampler,
+    shadow_view: &wgpu::TextureView,
+    shadow_sampler: &wgpu::Sampler,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("miro_frame_bg"),
@@ -1184,10 +1915,19 @@ fn create_frame_bg(
                 binding: 2,
                 resource: wgpu::BindingResource::Sampler(env_sampler),
             },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(shadow_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::Sampler(shadow_sampler),
+            },
         ],
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sub_frustum_proj(
     camera: &CameraState,
     full_aspect: f32,

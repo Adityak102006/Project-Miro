@@ -48,11 +48,20 @@ pub struct CacheStats {
 
 /// Persistent user preferences saved in TOML.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppSettings {
     pub theme: ThemeMode,
     pub quality: QualityLevel,
     pub show_stats: bool,
     pub cache_budget_bytes: u64,
+    pub ui_scale: f32,
+    pub show_left: bool,
+    pub show_right: bool,
+    pub show_bottom: bool,
+    pub left_width: f32,
+    pub right_width: f32,
+    pub bottom_height: f32,
+    pub author_name: String,
 }
 
 impl Default for AppSettings {
@@ -62,6 +71,14 @@ impl Default for AppSettings {
             quality: QualityLevel::High,
             show_stats: true,
             cache_budget_bytes: DEFAULT_CACHE_BUDGET_BYTES,
+            ui_scale: 1.0,
+            show_left: true,
+            show_right: true,
+            show_bottom: true,
+            left_width: 248.0,
+            right_width: 274.0,
+            bottom_height: 110.0,
+            author_name: "local".into(),
         }
     }
 }
@@ -153,6 +170,18 @@ impl LibraryStore {
                 category TEXT NOT NULL,
                 bytes INTEGER NOT NULL,
                 last_accessed_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS model_annotations (
+                model_id INTEGER PRIMARY KEY,
+                json TEXT NOT NULL,
+                FOREIGN KEY(model_id) REFERENCES models(id) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS batch_jobs (
+                id TEXT PRIMARY KEY,
+                payload_json TEXT NOT NULL,
+                state TEXT NOT NULL,
+                error TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL
             );",
         )?;
         Ok(())
@@ -213,6 +242,110 @@ impl LibraryStore {
             "UPDATE models SET title = ?1 WHERE id = ?2",
             params![new_title, id],
         )?;
+        Ok(())
+    }
+
+    pub fn update_model_tags(&self, id: i64, tags: &str) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE models SET tags = ?1 WHERE id = ?2",
+            params![tags, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_model_config(
+        &self,
+        id: i64,
+        config_json: &str,
+        thumbnail_png: Option<&[u8]>,
+    ) -> Result<(), StoreError> {
+        if let Some(thumb) = thumbnail_png {
+            self.conn.execute(
+                "UPDATE models SET config_json = ?1, thumbnail_png = ?2 WHERE id = ?3",
+                params![config_json, thumb, id],
+            )?;
+        } else {
+            self.conn.execute(
+                "UPDATE models SET config_json = ?1 WHERE id = ?2",
+                params![config_json, id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn find_model_by_source(&self, source_path: &str) -> Result<Option<i64>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM models WHERE source_path = ?1 ORDER BY id DESC LIMIT 1")?;
+        let mut rows = stmt.query(params![source_path])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(row.get(0)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn save_annotations(&self, model_id: i64, json: &str) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO model_annotations (model_id, json) VALUES (?1, ?2)
+             ON CONFLICT(model_id) DO UPDATE SET json = excluded.json",
+            params![model_id, json],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_annotations(&self, model_id: i64) -> Result<Option<String>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT json FROM model_annotations WHERE model_id = ?1")?;
+        let mut rows = stmt.query(params![model_id])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(row.get(0)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn upsert_batch_job(
+        &self,
+        id: &str,
+        payload_json: &str,
+        state: &str,
+        error: &str,
+    ) -> Result<(), StoreError> {
+        let now = unix_now() as i64;
+        self.conn.execute(
+            "INSERT INTO batch_jobs (id, payload_json, state, error, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+               payload_json = excluded.payload_json,
+               state = excluded.state,
+               error = excluded.error,
+               updated_at = excluded.updated_at",
+            params![id, payload_json, state, error, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_batch_jobs(&self) -> Result<Vec<(String, String, String, String)>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, payload_json, state, error FROM batch_jobs ORDER BY updated_at ASC, id ASC")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn clear_batch_jobs(&self, finished_only: bool) -> Result<(), StoreError> {
+        if finished_only {
+            self.conn
+                .execute("DELETE FROM batch_jobs WHERE state IN ('done', 'skipped')", [])?;
+        } else {
+            self.conn.execute("DELETE FROM batch_jobs", [])?;
+        }
         Ok(())
     }
 
@@ -322,7 +455,8 @@ impl LibraryStore {
         Ok(())
     }
 
-    /// Export library metadata and thumbnails as a single `.zip` backup archive.
+    /// Export library metadata, thumbnails, and referenced model files (when present)
+    /// as a single `.zip` backup archive.
     pub fn export_backup_zip(&self, out_zip: &Path) -> Result<(), StoreError> {
         if let Some(parent) = out_zip.parent() {
             fs::create_dir_all(parent)?;
@@ -334,13 +468,26 @@ impl LibraryStore {
 
         let manifest: Vec<BackupRecord> = entries
             .iter()
-            .map(|e| BackupRecord {
-                title: e.title.clone(),
-                source_path: e.source_path.clone(),
-                tags: e.tags.clone(),
-                favorite: e.favorite,
-                config_json: e.config_json.clone(),
-                thumb_file: format!("thumbs/{}.png", e.id),
+            .map(|e| {
+                let src = Path::new(&e.source_path);
+                let model_file = if src.is_file() {
+                    let ext = src
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("bin");
+                    Some(format!("models/{}.{}", e.id, ext))
+                } else {
+                    None
+                };
+                BackupRecord {
+                    title: e.title.clone(),
+                    source_path: e.source_path.clone(),
+                    tags: e.tags.clone(),
+                    favorite: e.favorite,
+                    config_json: e.config_json.clone(),
+                    thumb_file: format!("thumbs/{}.png", e.id),
+                    model_file,
+                }
             })
             .collect();
         zip.start_file("library.json", opts)
@@ -355,13 +502,33 @@ impl LibraryStore {
                     .map_err(|e| StoreError::Zip(e.to_string()))?;
                 zip.write_all(&entry.thumbnail_png)?;
             }
+            if let Some(model_file) = &rec.model_file {
+                if let Ok(bytes) = fs::read(&entry.source_path) {
+                    zip.start_file(model_file, opts)
+                        .map_err(|e| StoreError::Zip(e.to_string()))?;
+                    zip.write_all(&bytes)?;
+                }
+            }
         }
         zip.finish().map_err(|e| StoreError::Zip(e.to_string()))?;
         Ok(())
     }
 
     /// Import entries from a `.zip` backup archive created by `export_backup_zip`.
+    /// Embedded model files (if present) are extracted under `restore_models_dir`.
     pub fn import_backup_zip(&self, in_zip: &Path) -> Result<usize, StoreError> {
+        let restore_dir = in_zip
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("restored_models");
+        self.import_backup_zip_to(in_zip, &restore_dir)
+    }
+
+    pub fn import_backup_zip_to(
+        &self,
+        in_zip: &Path,
+        restore_models_dir: &Path,
+    ) -> Result<usize, StoreError> {
         let file = fs::File::open(in_zip)?;
         let mut archive = zip::ZipArchive::new(file).map_err(|e| StoreError::Zip(e.to_string()))?;
         let manifest_bytes = {
@@ -381,7 +548,22 @@ impl LibraryStore {
             if let Ok(mut tf) = archive.by_name(&rec.thumb_file) {
                 let _ = tf.read_to_end(&mut thumb);
             }
-            let id = self.add_model(&rec.title, &rec.source_path, &rec.tags, &rec.config_json, &thumb)?;
+            let mut source_path = rec.source_path.clone();
+            if let Some(model_file) = &rec.model_file {
+                if let Ok(mut mf) = archive.by_name(model_file) {
+                    let fname = Path::new(model_file)
+                        .file_name()
+                        .unwrap_or_default();
+                    if fs::create_dir_all(restore_models_dir).is_ok() {
+                        let dest = restore_models_dir.join(fname);
+                        let mut buf = Vec::new();
+                        if mf.read_to_end(&mut buf).is_ok() && fs::write(&dest, buf).is_ok() {
+                            source_path = dest.display().to_string();
+                        }
+                    }
+                }
+            }
+            let id = self.add_model(&rec.title, &source_path, &rec.tags, &rec.config_json, &thumb)?;
             if rec.favorite {
                 self.set_favorite(id, true)?;
             }
@@ -399,6 +581,8 @@ struct BackupRecord {
     favorite: bool,
     config_json: String,
     thumb_file: String,
+    #[serde(default)]
+    model_file: Option<String>,
 }
 
 fn unix_now() -> u64 {
@@ -453,6 +637,14 @@ mod tests {
             quality: QualityLevel::Ultra,
             show_stats: false,
             cache_budget_bytes: 2 * 1024 * 1024 * 1024,
+            ui_scale: 1.25,
+            show_left: false,
+            show_right: true,
+            show_bottom: false,
+            left_width: 260.0,
+            right_width: 300.0,
+            bottom_height: 140.0,
+            author_name: "bench".into(),
         };
         s.save(&path).unwrap();
         assert_eq!(AppSettings::load_or_default(&path), s);

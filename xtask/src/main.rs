@@ -146,7 +146,7 @@ fn cmd_cache_report() -> Result<(), String> {
 
     if target_dir.is_dir() {
         let mut entries = child_sizes(&target_dir);
-        entries.sort_by(|a, b| b.1.cmp(&a.1));
+        entries.sort_by_key(|a| std::cmp::Reverse(a.1));
         for (name, bytes) in entries.iter().take(10) {
             println!("  {:<28} {:>10}", name, format_bytes(*bytes));
         }
@@ -172,7 +172,7 @@ fn cmd_cache_report() -> Result<(), String> {
 
 fn print_dir_summary(label: &str, path: &Path) {
     if !path.exists() {
-        println!("{:<30} {:>10}  ({})", label, "0 B", "absent");
+        println!("{:<30} {:>10}  (absent)", label, "0 B");
         return;
     }
     let size = dir_size(path);

@@ -1,17 +1,21 @@
-//! Minimal pure-Rust PLY loader (ASCII and binary little-endian).
+//! Minimal pure-Rust PLY loader (ASCII, binary little-endian, and binary big-endian).
 //! Avoids depending on unmaintained `ply-rs 0.1`.
 
 use std::io::BufRead;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use miro_core::{MeshData, MeshRole, Vertex};
 
 use crate::IoError;
 
+const MAX_PLY_FILE_BYTES: u64 = 512 * 1024 * 1024;
+
 #[derive(Clone, Copy)]
 enum PlyFormat {
     Ascii,
     BinaryLe,
+    BinaryBe,
 }
 
 #[derive(Clone, Copy)]
@@ -41,28 +45,44 @@ impl PropType {
         }
     }
 
-    fn read_le(self, bytes: &[u8], off: &mut usize) -> Option<f64> {
+    fn read_bin(self, bytes: &[u8], off: &mut usize, big_endian: bool) -> Option<f64> {
         let take = |n: usize, off: &mut usize| -> Option<&[u8]> {
             let end = off.checked_add(n)?;
             let slice = bytes.get(*off..end)?;
             *off = end;
             Some(slice)
         };
-        let v = match self {
-            Self::F32 => f32::from_le_bytes(take(4, off)?.try_into().ok()?) as f64,
-            Self::F64 => f64::from_le_bytes(take(8, off)?.try_into().ok()?),
-            Self::I8 => take(1, off)?[0] as i8 as f64,
-            Self::U8 => take(1, off)?[0] as f64,
-            Self::I16 => i16::from_le_bytes(take(2, off)?.try_into().ok()?) as f64,
-            Self::U16 => u16::from_le_bytes(take(2, off)?.try_into().ok()?) as f64,
-            Self::I32 => i32::from_le_bytes(take(4, off)?.try_into().ok()?) as f64,
-            Self::U32 => u32::from_le_bytes(take(4, off)?.try_into().ok()?) as f64,
+        let v = match (self, big_endian) {
+            (Self::F32, false) => f32::from_le_bytes(take(4, off)?.try_into().ok()?) as f64,
+            (Self::F32, true) => f32::from_be_bytes(take(4, off)?.try_into().ok()?) as f64,
+            (Self::F64, false) => f64::from_le_bytes(take(8, off)?.try_into().ok()?),
+            (Self::F64, true) => f64::from_be_bytes(take(8, off)?.try_into().ok()?),
+            (Self::I8, _) => take(1, off)?[0] as i8 as f64,
+            (Self::U8, _) => take(1, off)?[0] as f64,
+            (Self::I16, false) => i16::from_le_bytes(take(2, off)?.try_into().ok()?) as f64,
+            (Self::I16, true) => i16::from_be_bytes(take(2, off)?.try_into().ok()?) as f64,
+            (Self::U16, false) => u16::from_le_bytes(take(2, off)?.try_into().ok()?) as f64,
+            (Self::U16, true) => u16::from_be_bytes(take(2, off)?.try_into().ok()?) as f64,
+            (Self::I32, false) => i32::from_le_bytes(take(4, off)?.try_into().ok()?) as f64,
+            (Self::I32, true) => i32::from_be_bytes(take(4, off)?.try_into().ok()?) as f64,
+            (Self::U32, false) => u32::from_le_bytes(take(4, off)?.try_into().ok()?) as f64,
+            (Self::U32, true) => u32::from_be_bytes(take(4, off)?.try_into().ok()?) as f64,
         };
         Some(v)
     }
 }
 
-pub fn load_ply_mesh(path: &Path) -> Result<MeshData, IoError> {
+pub fn load_ply_mesh(path: &Path, cancel: &AtomicBool) -> Result<MeshData, IoError> {
+    let meta = std::fs::metadata(path).map_err(|e| IoError::Read {
+        path: path.display().to_string(),
+        message: e.to_string(),
+    })?;
+    if meta.len() > MAX_PLY_FILE_BYTES {
+        return Err(IoError::Read {
+            path: path.display().to_string(),
+            message: format!("file exceeds {} MiB limit", MAX_PLY_FILE_BYTES / (1024 * 1024)),
+        });
+    }
     let raw = std::fs::read(path).map_err(|e| IoError::Read {
         path: path.display().to_string(),
         message: e.to_string(),
@@ -100,6 +120,7 @@ pub fn load_ply_mesh(path: &Path) -> Result<MeshData, IoError> {
                 format = match parts.get(1).copied() {
                     Some("ascii") => Some(PlyFormat::Ascii),
                     Some("binary_little_endian") => Some(PlyFormat::BinaryLe),
+                    Some("binary_big_endian") => Some(PlyFormat::BinaryBe),
                     Some(other) => {
                         return Err(IoError::Parse {
                             path: path.display().to_string(),
@@ -170,7 +191,10 @@ pub fn load_ply_mesh(path: &Path) -> Result<MeshData, IoError> {
                 message: e.to_string(),
             })?;
             let mut lines = text.lines().filter(|l| !l.trim().is_empty());
-            for _ in 0..vertex_count {
+            for vi in 0..vertex_count {
+                if vi % 4096 == 0 && cancel.load(Ordering::Relaxed) {
+                    return Err(IoError::Cancelled);
+                }
                 let Some(l) = lines.next() else {
                     break;
                 };
@@ -197,7 +221,10 @@ pub fn load_ply_mesh(path: &Path) -> Result<MeshData, IoError> {
                     ],
                 });
             }
-            for _ in 0..face_count {
+            for fi in 0..face_count {
+                if fi % 4096 == 0 && cancel.load(Ordering::Relaxed) {
+                    return Err(IoError::Cancelled);
+                }
                 let Some(l) = lines.next() else {
                     break;
                 };
@@ -210,17 +237,24 @@ pub fn load_ply_mesh(path: &Path) -> Result<MeshData, IoError> {
                     continue;
                 }
                 let face: Vec<u32> = toks[1..=n].iter().filter_map(|s| s.parse().ok()).collect();
+                if face.len() != n || face.iter().any(|&i| i as usize >= vertices.len()) {
+                    continue;
+                }
                 for k in 1..(face.len() - 1) {
                     indices.extend_from_slice(&[face[0], face[k], face[k + 1]]);
                 }
             }
         }
-        PlyFormat::BinaryLe => {
+        PlyFormat::BinaryLe | PlyFormat::BinaryBe => {
+            let big_endian = matches!(format, PlyFormat::BinaryBe);
             let mut off = 0usize;
-            for _ in 0..vertex_count {
+            for vi in 0..vertex_count {
+                if vi % 4096 == 0 && cancel.load(Ordering::Relaxed) {
+                    return Err(IoError::Cancelled);
+                }
                 let mut vals = vec![0.0f32; vertex_props.len()];
                 for (slot, (_, ty)) in vals.iter_mut().zip(&vertex_props) {
-                    *slot = ty.read_le(body, &mut off).ok_or_else(|| IoError::Parse {
+                    *slot = ty.read_bin(body, &mut off, big_endian).ok_or_else(|| IoError::Parse {
                         path: path.display().to_string(),
                         message: "truncated binary PLY vertex".into(),
                     })? as f32;
@@ -238,22 +272,28 @@ pub fn load_ply_mesh(path: &Path) -> Result<MeshData, IoError> {
                     ],
                 });
             }
-            for _ in 0..face_count {
+            for fi in 0..face_count {
+                if fi % 4096 == 0 && cancel.load(Ordering::Relaxed) {
+                    return Err(IoError::Cancelled);
+                }
                 let n = face_len_ty
-                    .read_le(body, &mut off)
+                    .read_bin(body, &mut off, big_endian)
                     .ok_or_else(|| IoError::Parse {
                         path: path.display().to_string(),
                         message: "truncated binary PLY face count".into(),
                     })? as usize;
-                let mut face = Vec::with_capacity(n);
+                let mut face = Vec::with_capacity(n.min(64));
                 for _ in 0..n {
                     let idx = face_idx_ty
-                        .read_le(body, &mut off)
+                        .read_bin(body, &mut off, big_endian)
                         .ok_or_else(|| IoError::Parse {
                             path: path.display().to_string(),
                             message: "truncated binary PLY face index".into(),
                         })? as u32;
                     face.push(idx);
+                }
+                if face.iter().any(|&i| i as usize >= vertices.len()) {
+                    continue;
                 }
                 for k in 1..face.len().saturating_sub(1) {
                     indices.extend_from_slice(&[face[0], face[k], face[k + 1]]);
@@ -301,7 +341,7 @@ end_header
 4 0 1 2 3
 ";
         std::fs::write(&path, content).unwrap();
-        let mesh = load_ply_mesh(&path).unwrap();
+        let mesh = load_ply_mesh(&path, &AtomicBool::new(false)).unwrap();
         let _ = std::fs::remove_file(&path);
         assert_eq!(mesh.vertices.len(), 4);
         assert_eq!(mesh.indices.len(), 6);

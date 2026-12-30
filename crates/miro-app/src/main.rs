@@ -9,15 +9,28 @@ use std::sync::mpsc::Receiver;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
+use miro_batch::{
+    BatchControl, BatchEvent, BatchFormat, BatchJob, CameraAngle, JobState, Priority,
+    estimate_batch, run_batch_pipeline,
+};
 use miro_core::{
     Annotation, CameraState, MaterialKind, MaterialPreset, MeshAssignment, MeshRole, MetalFinish,
     ProjectConfig, QualityLevel, Scene, StudioPreset, ThemeMode, UndoStack, Variant,
-    default_gem_presets, default_metal_presets, find_default_preset, pick_scene, ray_from_viewport,
+    find_preset, pick_scene, ray_from_viewport,
 };
-use miro_geo::{build_sample_solitaire_ring, estimate_mass_g};
-use miro_io::{LoadEvent, export_glb, export_showcase_folder, spawn_load_worker};
+use miro_geo::{
+    BandParams, RingParams, StoneRecord, build_band, build_ring,
+    build_sample_solitaire_ring, estimate_mass_g, estimate_ring_inner_diameter_mm,
+    inner_diameter_mm_to_eu_size, inner_diameter_mm_to_in_size, inner_diameter_mm_to_uk_size,
+    inner_diameter_mm_to_us_size, parse_dxf_profile, parse_svg_profile,
+};
+use miro_io::{
+    LoadEvent, export_glb, export_showcase_folder, export_stl, export_stone_csv,
+    load_material_presets, spawn_load_worker,
+};
 use miro_render::{AdapterInfoSummary, EnvironmentSettings, MiroRenderer, block_on};
 use miro_store::{AppSettings, LibraryEntry, LibraryStore, default_cache_dir, default_data_dir};
+use ui::configurator::{ConfigMode, draw_configurator_panel};
 use ui::theme::{Palette, SPACE_SM, SPACE_XS, apply_theme};
 use ui::widgets::{color_swatch, draw_orientation_gizmo, labeled_slider, property_row, section_header};
 use winit::application::ApplicationHandler;
@@ -30,12 +43,21 @@ use winit::window::{Window, WindowId};
 #[derive(Debug, Clone, PartialEq)]
 struct EditableState {
     materials: HashMap<String, MaterialPreset>,
+    roles: HashMap<String, MeshRole>,
     env: EnvironmentSettings,
+}
+
+struct VariantTransition {
+    from: HashMap<String, MaterialPreset>,
+    to: HashMap<String, MaterialPreset>,
+    start: Instant,
+    duration_sec: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LeftTab {
     Scene,
+    Config,
     Library,
     Notes,
 }
@@ -79,16 +101,33 @@ struct PendingLoad {
     stage: String,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum PickerAction {
+    ImportModel,
+    LoadHdri,
+    ImportProfile,
+    ExportStl,
+    ExportCsv,
+    ExportGlb,
+    SaveConfig,
+    LoadConfig,
+    SaveNotes,
+    LoadNotes,
+    BackupLibrary,
+    RestoreLibrary,
+}
+
 struct MiroApp {
+    egui_state: egui_winit::State,
+    egui_ctx: egui::Context,
     egui_renderer: egui_wgpu::Renderer,
     renderer: MiroRenderer,
     surface: wgpu::Surface<'static>,
     surface_config: wgpu::SurfaceConfiguration,
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
+    // Drop window last so Wayland/wgpu/clipboard handles tear down before the display closes.
     window: Arc<Window>,
-    egui_ctx: egui::Context,
-    egui_state: egui_winit::State,
     viewport_tex_ids: Option<[egui::TextureId; 2]>,
     viewport_active_idx: usize,
 
@@ -98,12 +137,15 @@ struct MiroApp {
     undo: UndoStack<EditableState>,
     variants: Vec<Variant>,
     new_variant_name: String,
+    variant_transition: Option<VariantTransition>,
     metal_presets: Vec<MaterialPreset>,
     gem_presets: Vec<MaterialPreset>,
 
     annotations: Vec<Annotation>,
     pin_comment_mode: bool,
     new_note_text: String,
+    editing_note_id: Option<u64>,
+    editing_note_text: String,
 
     store: Option<LibraryStore>,
     data_dir: PathBuf,
@@ -111,15 +153,40 @@ struct MiroApp {
     settings_path: PathBuf,
     settings: AppSettings,
     library_entries: Vec<LibraryEntry>,
+    library_thumbs: HashMap<i64, egui::TextureHandle>,
+    active_library_id: Option<i64>,
+    pending_open_config: Option<(i64, String)>,
     library_search: String,
     library_favorites_only: bool,
     library_rename_id: Option<i64>,
     library_rename_text: String,
+    library_tags_id: Option<i64>,
+    library_tags_text: String,
     library_dirty: bool,
+    custom_hdri_label: Option<String>,
+    quit_requested: bool,
+
+    // Phase 2 configurator state
+    config_mode: ConfigMode,
+    ring_params: RingParams,
+    band_params: BandParams,
+    active_stones: Vec<StoneRecord>,
+
+    // Phase 2 batch renderer state
+    batch_jobs: Vec<BatchJob>,
+    batch_states: HashMap<String, (JobState, f32)>,
+    batch_control: Arc<BatchControl>,
+    batch_rx: Option<Receiver<BatchEvent>>,
+    batch_skip_existing: bool,
+    batch_overnight: bool,
+    batch_running: bool,
+    batch_seq: usize,
 
     pending_load: Option<PendingLoad>,
+    pending_picker: Option<(PickerAction, Receiver<Option<PathBuf>>)>,
     show_import_dialog: bool,
     import_path_input: String,
+    import_browse_dir: PathBuf,
     show_export_dialog: bool,
     export_width: u32,
     export_height: u32,
@@ -212,7 +279,9 @@ impl MiroApp {
         };
 
         let egui_ctx = egui::Context::default();
+        load_optional_bundled_font(&egui_ctx);
         apply_theme(&egui_ctx, settings.theme);
+        egui_ctx.set_zoom_factor(settings.ui_scale.clamp(0.75, 1.75));
         let egui_state = egui_winit::State::new(
             egui_ctx.clone(),
             egui::ViewportId::ROOT,
@@ -232,10 +301,14 @@ impl MiroApp {
             },
         );
 
+        let (metal_presets, gem_presets) =
+            load_material_presets(Path::new("assets/presets/materials.json"));
         let scene = build_sample_solitaire_ring();
         let mut renderer = MiroRenderer::new(device.clone(), queue.clone(), adapter_info.clone());
+        renderer.set_env_cache_dir(cache_dir.join("env"));
         renderer.set_scene(&scene);
-        let materials = default_materials_for_scene(&scene);
+        let materials = default_materials_for_scene(&scene, &metal_presets, &gem_presets);
+        let roles = roles_for_scene(&scene);
 
         let mut camera = CameraState::default();
         camera.focus_bounds(scene.bounds_mm, true);
@@ -244,6 +317,10 @@ impl MiroApp {
             scene.name,
             scene.triangle_count()
         ));
+
+        let show_left = settings.show_left;
+        let show_right = settings.show_right;
+        let show_bottom = settings.show_bottom;
 
         Ok(Self {
             egui_renderer,
@@ -261,30 +338,59 @@ impl MiroApp {
             scene,
             state: EditableState {
                 materials,
+                roles,
                 env: EnvironmentSettings::default(),
             },
             undo: UndoStack::new(64),
             variants: Vec::new(),
             new_variant_name: String::new(),
-            metal_presets: default_metal_presets(),
-            gem_presets: default_gem_presets(),
+            variant_transition: None,
+            metal_presets,
+            gem_presets,
             annotations: Vec::new(),
             pin_comment_mode: false,
             new_note_text: String::new(),
+            editing_note_id: None,
+            editing_note_text: String::new(),
             store,
             data_dir,
             cache_dir,
             settings_path,
             settings,
             library_entries: Vec::new(),
+            library_thumbs: HashMap::new(),
+            active_library_id: None,
+            pending_open_config: None,
             library_search: String::new(),
             library_favorites_only: false,
             library_rename_id: None,
             library_rename_text: String::new(),
+            library_tags_id: None,
+            library_tags_text: String::new(),
             library_dirty: true,
+            custom_hdri_label: None,
+            quit_requested: false,
+            config_mode: ConfigMode::Ring,
+            ring_params: RingParams::default(),
+            band_params: BandParams::default(),
+            active_stones: Vec::new(),
+            batch_jobs: Vec::new(),
+            batch_states: HashMap::new(),
+            batch_control: Arc::new(BatchControl::default()),
+            batch_rx: None,
+            batch_skip_existing: true,
+            batch_overnight: false,
+            batch_running: false,
+            batch_seq: 1,
             pending_load: None,
+            pending_picker: None,
             show_import_dialog: false,
             import_path_input: String::new(),
+            import_browse_dir: std::env::var_os("HOME")
+                .map(|h| PathBuf::from(h).join("Documents"))
+                .filter(|p| p.is_dir())
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from(".")),
             show_export_dialog: false,
             export_width: 1920,
             export_height: 1080,
@@ -294,9 +400,9 @@ impl MiroApp {
             show_settings_dialog: false,
             camera,
             viewport_aspect: 16.0 / 9.0,
-            show_left: true,
-            show_right: true,
-            show_bottom: true,
+            show_left,
+            show_right,
+            show_bottom,
             left_tab: LeftTab::Scene,
             bottom_tab: BottomTab::Console,
             console_lines,
@@ -369,11 +475,16 @@ impl MiroApp {
     }
 
     fn apply_loaded_scene(&mut self, scene: Scene, source_path: Option<&Path>) {
+        let open_existing = self.pending_open_config.take();
         self.renderer.set_scene(&scene);
-        self.state.materials = default_materials_for_scene(&scene);
+        self.state.materials =
+            default_materials_for_scene(&scene, &self.metal_presets, &self.gem_presets);
+        self.state.roles = roles_for_scene(&scene);
         self.selected_mesh_id = scene.meshes.first().map(|m| m.id.clone());
         self.variants.clear();
         self.annotations.clear();
+        self.variant_transition = None;
+        self.undo = UndoStack::new(64);
         self.camera
             .focus_bounds(scene.bounds_mm, platform::prefers_reduced_motion());
         self.scene = scene;
@@ -385,33 +496,88 @@ impl MiroApp {
             self.scene.triangle_count()
         ));
 
-        // Generate thumbnail & persist into local SQLite library.
+        if let Some((lib_id, cfg_json)) = open_existing {
+            self.active_library_id = Some(lib_id);
+            if let Ok(cfg) = serde_json::from_str::<ProjectConfig>(&cfg_json) {
+                self.apply_project_config(cfg);
+            }
+            if let Some(store) = self.store.as_ref() {
+                if let Ok(Some(notes_json)) = store.load_annotations(lib_id) {
+                    if let Ok(notes) = serde_json::from_str::<Vec<Annotation>>(&notes_json) {
+                        self.annotations = notes;
+                    }
+                }
+            }
+            self.undo = UndoStack::new(64);
+            return;
+        }
+
+        // Generate thumbnail & persist into local SQLite library without duplicating existing paths.
         if let Some(path) = source_path {
+            let src_str = path.display().to_string();
             let thumb_png = self.render_thumbnail_png();
             let cfg_json = serde_json::to_string(&self.build_project_config()).unwrap_or_default();
             if let Some(store) = self.store.as_ref() {
-                match store.add_model(
-                    &self.scene.name,
-                    &path.display().to_string(),
-                    "",
-                    &cfg_json,
-                    &thumb_png,
-                ) {
-                    Ok(_) => {
+                let existing = store.find_model_by_source(&src_str).ok().flatten();
+                let res = if let Some(id) = existing {
+                    store
+                        .update_model_config(id, &cfg_json, Some(&thumb_png))
+                        .map(|()| id)
+                } else {
+                    store.add_model(&self.scene.name, &src_str, "", &cfg_json, &thumb_png)
+                };
+                match res {
+                    Ok(id) => {
+                        self.active_library_id = Some(id);
+                        self.library_thumbs.remove(&id);
                         self.library_dirty = true;
                         if !thumb_png.is_empty() {
-                            let _ = store.record_cache_entry(
-                                &format!("thumb_{}.png", self.scene.name),
-                                "thumbnails",
-                                thumb_png.len() as u64,
-                                self.settings.cache_budget_bytes,
-                                &self.cache_dir,
-                            );
+                            let rel = format!("thumbs/{id}.png");
+                            let full = self.cache_dir.join(&rel);
+                            if let Some(parent) = full.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            if std::fs::write(&full, &thumb_png).is_ok() {
+                                let _ = store.record_cache_entry(
+                                    &rel,
+                                    "thumbnails",
+                                    thumb_png.len() as u64,
+                                    self.settings.cache_budget_bytes,
+                                    &self.cache_dir,
+                                );
+                            }
                         }
                     }
                     Err(err) => self.log(format!("Library save failed: {err}")),
                 }
             }
+        } else {
+            self.active_library_id = None;
+        }
+    }
+
+    fn persist_active_annotations(&self) {
+        if let (Some(id), Some(store)) = (self.active_library_id, self.store.as_ref()) {
+            if let Ok(json) = serde_json::to_string(&self.annotations) {
+                let _ = store.save_annotations(id, &json);
+            }
+        }
+    }
+
+    fn ensure_library_thumb(&mut self, entry: &LibraryEntry) {
+        if self.library_thumbs.contains_key(&entry.id) || entry.thumbnail_png.is_empty() {
+            return;
+        }
+        if let Ok(img) = image::load_from_memory(&entry.thumbnail_png) {
+            let rgba = img.to_rgba8();
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            let color_img = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+            let tex = self.egui_ctx.load_texture(
+                format!("lib_thumb_{}", entry.id),
+                color_img,
+                egui::TextureOptions::LINEAR,
+            );
+            self.library_thumbs.insert(entry.id, tex);
         }
     }
 
@@ -496,7 +662,12 @@ impl MiroApp {
             if let Some(m) = self.scene.meshes.iter_mut().find(|m| m.id == assignment.mesh_id) {
                 m.role = assignment.role;
             }
-            if let Some(preset) = find_default_preset(&assignment.material_preset_id) {
+            self.state
+                .roles
+                .insert(assignment.mesh_id.clone(), assignment.role);
+            if let Some(preset) =
+                find_preset(&assignment.material_preset_id, &self.metal_presets, &self.gem_presets)
+            {
                 self.state
                     .materials
                     .insert(assignment.mesh_id, preset);
@@ -507,7 +678,16 @@ impl MiroApp {
         self.log(format!("Loaded configuration for {}", cfg.model_name));
     }
 
+    fn sync_roles_to_scene(&mut self) {
+        for mesh in &mut self.scene.meshes {
+            if let Some(&role) = self.state.roles.get(&mesh.id) {
+                mesh.role = role;
+            }
+        }
+    }
+
     fn sync_materials(&mut self) {
+        self.sync_roles_to_scene();
         for mesh in &self.scene.meshes {
             if let Some(mat) = self.state.materials.get(&mesh.id) {
                 let selected = self.selected_mesh_id.as_deref() == Some(mesh.id.as_str());
@@ -522,12 +702,18 @@ impl MiroApp {
         if prev != self.state {
             self.undo.push(prev);
             self.needs_material_sync = true;
+            if let (Some(id), Some(store)) = (self.active_library_id, self.store.as_ref()) {
+                if let Ok(cfg_json) = serde_json::to_string(&self.build_project_config()) {
+                    let _ = store.update_model_config(id, &cfg_json, None);
+                }
+            }
         }
     }
 
     fn do_undo(&mut self) {
         if let Some(prev) = self.undo.undo(self.state.clone()) {
             self.state = prev;
+            self.variant_transition = None;
             self.needs_material_sync = true;
         }
     }
@@ -535,6 +721,7 @@ impl MiroApp {
     fn do_redo(&mut self) {
         if let Some(next) = self.undo.redo(self.state.clone()) {
             self.state = next;
+            self.variant_transition = None;
             self.needs_material_sync = true;
         }
     }
@@ -543,6 +730,12 @@ impl MiroApp {
         self.show_left = true;
         self.show_right = true;
         self.show_bottom = true;
+        self.settings.show_left = true;
+        self.settings.show_right = true;
+        self.settings.show_bottom = true;
+        self.settings.ui_scale = 1.0;
+        self.egui_ctx.set_zoom_factor(1.0);
+        self.settings_dirty = true;
         self.left_tab = LeftTab::Scene;
         self.bottom_tab = BottomTab::Console;
     }
@@ -639,9 +832,402 @@ impl MiroApp {
         }
     }
 
+    fn rebuild_configured_piece(&mut self) {
+        let (piece, metal_id, gem_id, inlay_metal_id, finish) = match self.config_mode {
+            ConfigMode::Ring => (
+                build_ring(&self.ring_params),
+                self.ring_params.metal_preset_id.clone(),
+                self.ring_params.gem_preset_id.clone(),
+                None,
+                MetalFinish::Polished,
+            ),
+            ConfigMode::Band => (
+                build_band(&self.band_params),
+                self.band_params.metal_preset_id.clone(),
+                "diamond".into(),
+                Some(self.band_params.inlay_metal_preset_id.clone()),
+                self.band_params.finish,
+            ),
+        };
+        self.active_stones = piece.stones;
+        self.renderer.set_scene(&piece.scene);
+        self.state.materials.clear();
+        self.state.roles = roles_for_scene(&piece.scene);
+        for mesh in &piece.scene.meshes {
+            let mut preset = if mesh.role == MeshRole::Gem {
+                find_preset(&gem_id, &self.metal_presets, &self.gem_presets)
+            } else if mesh.id == "inlay" {
+                inlay_metal_id
+                    .as_deref()
+                    .and_then(|id| find_preset(id, &self.metal_presets, &self.gem_presets))
+            } else {
+                find_preset(&metal_id, &self.metal_presets, &self.gem_presets)
+            }
+            .unwrap_or_else(|| self.metal_presets[0].clone());
+            if mesh.role == MeshRole::Metal && mesh.id != "inlay" {
+                preset.finish = finish;
+            }
+            self.state.materials.insert(mesh.id.clone(), preset);
+        }
+        self.selected_mesh_id = piece.scene.meshes.first().map(|m| m.id.clone());
+        self.active_library_id = None;
+        self.scene = piece.scene;
+        self.needs_material_sync = true;
+    }
+
+    fn enqueue_multi_angle_batch(&mut self) {
+        let model_path = self
+            .active_library_id
+            .and_then(|id| self.library_entries.iter().find(|e| e.id == id))
+            .map(|e| PathBuf::from(&e.source_path));
+        let metal_id = match self.config_mode {
+            ConfigMode::Ring => self.ring_params.metal_preset_id.clone(),
+            ConfigMode::Band => self.band_params.metal_preset_id.clone(),
+        };
+        let gem_id = match self.config_mode {
+            ConfigMode::Ring => self.ring_params.gem_preset_id.clone(),
+            ConfigMode::Band => "diamond".into(),
+        };
+        let proj = self.scene.name.clone();
+        for angle in CameraAngle::ALL {
+            let id = format!("job_{:03}", self.batch_seq);
+            self.batch_seq += 1;
+            let job = BatchJob {
+                id: id.clone(),
+                project_name: proj.clone(),
+                model_path: model_path.clone(),
+                variant_name: format!("{metal_id}_{gem_id}"),
+                metal_preset_id: metal_id.clone(),
+                gem_preset_id: gem_id.clone(),
+                angle,
+                width: 1280,
+                height: 720,
+                format: BatchFormat::Png,
+                transparent_bg: false,
+                env_preset: self.state.env.preset,
+                quality: self.settings.quality,
+                samples: 8,
+                priority: Priority::Normal,
+                naming_template: "{project}/{variant}_{angle}_{resolution}".into(),
+            };
+            if let (Some(store), Ok(json)) = (self.store.as_ref(), serde_json::to_string(&job)) {
+                let _ = store.upsert_batch_job(&id, &json, "waiting", "");
+            }
+            self.batch_states.insert(id, (JobState::Waiting, 0.0));
+            self.batch_jobs.push(job);
+        }
+        self.bottom_tab = BottomTab::Queue;
+        self.log(format!("Queued 5 angle renders for {proj}."));
+    }
+
+    fn start_batch(&mut self) {
+        if self.batch_running || self.batch_jobs.is_empty() {
+            return;
+        }
+        let pending: Vec<BatchJob> = self
+            .batch_jobs
+            .iter()
+            .filter(|j| {
+                !matches!(
+                    self.batch_states.get(&j.id).map(|(s, _)| s),
+                    Some(JobState::Done | JobState::Skipped)
+                )
+            })
+            .cloned()
+            .collect();
+        if pending.is_empty() {
+            self.log("No pending batch jobs to run.");
+            return;
+        }
+        let control = Arc::new(BatchControl::default());
+        control
+            .overnight_mode
+            .store(self.batch_overnight, Ordering::Relaxed);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctrl_worker = control.clone();
+        let skip = self.batch_skip_existing;
+        let out_dir = PathBuf::from("exports/batch");
+        std::thread::spawn(move || {
+            let res = run_batch_pipeline(pending, out_dir, skip, ctrl_worker, move |ev| {
+                let _ = tx.send(ev);
+            });
+            if let Err(err) = res {
+                eprintln!("miro batch error: {err}");
+            }
+        });
+        self.batch_control = control;
+        self.batch_rx = Some(rx);
+        self.batch_running = true;
+        self.log("Batch render started -> exports/batch");
+    }
+
+    fn poll_batch(&mut self) {
+        let mut disconnected = false;
+        let mut events = Vec::new();
+        if let Some(rx) = self.batch_rx.as_ref() {
+            loop {
+                match rx.try_recv() {
+                    Ok(ev) => events.push(ev),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        for ev in events {
+            if let Some(store) = self.store.as_ref() {
+                if let Some(job) = self.batch_jobs.iter().find(|j| j.id == ev.job_id) {
+                    if let Ok(json) = serde_json::to_string(job) {
+                        let err = match &ev.state {
+                            JobState::Failed(r) => r.as_str(),
+                            _ => "",
+                        };
+                        let _ = store.upsert_batch_job(&ev.job_id, &json, ev.state.as_db_str(), err);
+                    }
+                }
+            }
+            if matches!(ev.state, JobState::Done | JobState::Failed(_)) {
+                self.log(format!(
+                    "Batch [{}] {} ({} ms)",
+                    ev.job_id,
+                    ev.state.display_text(),
+                    ev.render_ms
+                ));
+            }
+            self.batch_states
+                .insert(ev.job_id, (ev.state, ev.progress));
+        }
+        if disconnected {
+            self.batch_rx = None;
+            self.batch_running = false;
+            self.log("Batch run finished.");
+        }
+    }
+
+    fn resume_persisted_batch(&mut self) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        let Ok(rows) = store.list_batch_jobs() else {
+            return;
+        };
+        let mut loaded = 0usize;
+        for (id, payload, state, err) in rows {
+            if self.batch_jobs.iter().any(|j| j.id == id) {
+                continue;
+            }
+            if let Ok(job) = serde_json::from_str::<BatchJob>(&payload) {
+                let st = match state.as_str() {
+                    "done" => JobState::Done,
+                    "skipped" => JobState::Skipped,
+                    "failed" => JobState::Failed(err),
+                    "cancelled" => JobState::Cancelled,
+                    _ => JobState::Waiting,
+                };
+                let prog = if matches!(st, JobState::Done | JobState::Skipped | JobState::Failed(_)) {
+                    1.0
+                } else {
+                    0.0
+                };
+                self.batch_states.insert(id, (st, prog));
+                self.batch_jobs.push(job);
+                loaded += 1;
+            }
+        }
+        self.log(format!("Loaded {loaded} persisted batch job(s)."));
+    }
+
+    fn begin_open_picker(&mut self, action: PickerAction, title: &str) {
+        if self.pending_picker.is_some() {
+            self.log("A file dialog is already open.");
+            return;
+        }
+        let rx = platform::spawn_open_file_picker(title);
+        self.pending_picker = Some((action, rx));
+    }
+
+    fn begin_save_picker(&mut self, action: PickerAction, title: &str, default_name: &str) {
+        if self.pending_picker.is_some() {
+            self.log("A file dialog is already open.");
+            return;
+        }
+        let rx = platform::spawn_save_file_picker(title, default_name);
+        self.pending_picker = Some((action, rx));
+    }
+
+    fn poll_picker(&mut self) {
+        let result = if let Some((action, rx)) = self.pending_picker.as_ref() {
+            match rx.try_recv() {
+                Ok(path_opt) => Some((*action, path_opt)),
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some((*action, None)),
+            }
+        } else {
+            return;
+        };
+        self.pending_picker = None;
+        let Some((action, Some(path))) = result else {
+            return;
+        };
+        match action {
+            PickerAction::ImportModel => {
+                self.pending_open_config = None;
+                self.show_import_dialog = false;
+                self.start_import(path);
+            }
+            PickerAction::LoadHdri => match self.renderer.load_hdri(&path) {
+                Ok(()) => {
+                    self.custom_hdri_label = path
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned());
+                    self.log(format!("Loaded HDRI {}", path.display()));
+                }
+                Err(err) => self.log(format!("HDRI load failed: {err}")),
+            },
+            PickerAction::ImportProfile => match std::fs::read_to_string(&path) {
+                Ok(text) => {
+                    let is_dxf = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|s| s.eq_ignore_ascii_case("dxf"));
+                    let parsed = if is_dxf {
+                        parse_dxf_profile(&text)
+                    } else {
+                        parse_svg_profile(&text)
+                    };
+                    match parsed {
+                        Ok(pts) => {
+                            self.band_params.custom_profile_pts =
+                                Some(pts.into_iter().map(|p| [p.x, p.y]).collect());
+                            self.rebuild_configured_piece();
+                            self.log(format!("Imported profile {}", path.display()));
+                        }
+                        Err(err) => self.log(format!("Profile parse failed: {err}")),
+                    }
+                }
+                Err(err) => self.log(format!("Failed to read profile: {err}")),
+            },
+            PickerAction::ExportStl => match export_stl(&path, &self.scene) {
+                Ok(()) => self.log(format!("Exported STL {}", path.display())),
+                Err(err) => self.log(format!("STL export failed: {err}")),
+            },
+            PickerAction::ExportCsv => {
+                let rows: Vec<_> = self
+                    .active_stones
+                    .iter()
+                    .map(|s| {
+                        (
+                            s.index,
+                            s.shape.clone(),
+                            s.length_mm,
+                            s.width_mm,
+                            s.carat,
+                            s.position_mm,
+                            s.setting.clone(),
+                        )
+                    })
+                    .collect();
+                match export_stone_csv(&path, &rows) {
+                    Ok(()) => self.log(format!("Exported stone CSV {}", path.display())),
+                    Err(err) => self.log(format!("CSV export failed: {err}")),
+                }
+            }
+            PickerAction::ExportGlb => match export_glb(&path, &self.scene, &self.state.materials) {
+                Ok(()) => self.log(format!("Exported {}", path.display())),
+                Err(err) => self.log(format!("GLB export failed: {err}")),
+            },
+            PickerAction::SaveConfig => {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                match serde_json::to_string_pretty(&self.build_project_config())
+                    .map_err(|e| e.to_string())
+                    .and_then(|j| std::fs::write(&path, j).map_err(|e| e.to_string()))
+                {
+                    Ok(()) => self.log(format!("Saved {}", path.display())),
+                    Err(err) => self.log(format!("Save config failed: {err}")),
+                }
+            }
+            PickerAction::LoadConfig => {
+                match std::fs::read_to_string(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|s| serde_json::from_str::<ProjectConfig>(&s).map_err(|e| e.to_string()))
+                {
+                    Ok(cfg) => self.apply_project_config(cfg),
+                    Err(err) => self.log(format!("Load config failed ({}): {err}", path.display())),
+                }
+            }
+            PickerAction::SaveNotes => {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                match serde_json::to_string_pretty(&self.annotations)
+                    .map_err(|e| e.to_string())
+                    .and_then(|j| std::fs::write(&path, j).map_err(|e| e.to_string()))
+                {
+                    Ok(()) => self.log(format!("Saved {}", path.display())),
+                    Err(err) => self.log(format!("Save notes failed: {err}")),
+                }
+            }
+            PickerAction::LoadNotes => {
+                match std::fs::read_to_string(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|s| serde_json::from_str::<Vec<Annotation>>(&s).map_err(|e| e.to_string()))
+                {
+                    Ok(notes) => {
+                        self.annotations = notes;
+                        self.persist_active_annotations();
+                        self.log(format!("Loaded {} annotations.", self.annotations.len()));
+                    }
+                    Err(err) => self.log(format!("Load notes failed ({}): {err}", path.display())),
+                }
+            }
+            PickerAction::BackupLibrary => {
+                let msg = self.store.as_ref().map(|store| match store.export_backup_zip(&path) {
+                    Ok(()) => format!("Backed up library to {}", path.display()),
+                    Err(err) => format!("Backup failed: {err}"),
+                });
+                if let Some(m) = msg {
+                    self.log(m);
+                }
+            }
+            PickerAction::RestoreLibrary => {
+                let restore_dir = self.data_dir.join("restored_models");
+                let msg = self.store.as_ref().map(|store| {
+                    match store.import_backup_zip_to(&path, &restore_dir) {
+                        Ok(n) => {
+                            self.library_dirty = true;
+                            format!("Restored {n} entries from {}", path.display())
+                        }
+                        Err(err) => format!("Restore failed: {err}"),
+                    }
+                });
+                if let Some(m) = msg {
+                    self.log(m);
+                }
+            }
+        }
+    }
+
     fn render_frame(&mut self) {
         self.poll_import();
+        self.poll_picker();
+        self.poll_batch();
         self.refresh_library();
+        // Pre-decode any new library thumbnails before borrowing `self.library_entries` inside UI.
+        if self.left_tab == LeftTab::Library {
+            let to_decode: Vec<LibraryEntry> = self
+                .library_entries
+                .iter()
+                .filter(|e| !self.library_thumbs.contains_key(&e.id) && !e.thumbnail_png.is_empty())
+                .cloned()
+                .collect();
+            for entry in to_decode {
+                self.ensure_library_thumb(&entry);
+            }
+        }
         self.save_settings_if_dirty();
 
         let now = Instant::now();
@@ -649,7 +1235,23 @@ impl MiroApp {
         self.last_frame = now;
         self.frame_ms_avg = self.frame_ms_avg * 0.9 + (dt * 1000.0) * 0.1;
 
-        if self.needs_material_sync {
+        if let Some(tr) = self.variant_transition.as_ref() {
+            let t = ((now - tr.start).as_secs_f32() / tr.duration_sec.max(0.01)).clamp(0.0, 1.0);
+            for (mesh_id, target) in &tr.to {
+                let blended = tr
+                    .from
+                    .get(mesh_id)
+                    .map(|f| f.lerp_visual(target, t))
+                    .unwrap_or_else(|| target.clone());
+                let selected = self.selected_mesh_id.as_deref() == Some(mesh_id.as_str());
+                self.renderer.set_mesh_material(mesh_id, &blended, selected);
+            }
+            self.renderer.reset_accumulation();
+            if t >= 1.0 {
+                self.variant_transition = None;
+                self.needs_material_sync = true;
+            }
+        } else if self.needs_material_sync {
             self.sync_materials();
         }
         if self.camera.tick(dt, platform::prefers_reduced_motion()) {
@@ -698,7 +1300,8 @@ impl MiroApp {
                         }
                         ui.separator();
                         if ui.button("Quit").clicked() {
-                            std::process::exit(0);
+                            self.quit_requested = true;
+                            ui.close();
                         }
                     });
                     ui.menu_button("Edit", |ui| {
@@ -718,9 +1321,18 @@ impl MiroApp {
                         }
                     });
                     ui.menu_button("View", |ui| {
-                        ui.checkbox(&mut self.show_left, "Left panel");
-                        ui.checkbox(&mut self.show_right, "Right panel");
-                        ui.checkbox(&mut self.show_bottom, "Bottom panel");
+                        if ui.checkbox(&mut self.show_left, "Left panel").changed() {
+                            self.settings.show_left = self.show_left;
+                            self.settings_dirty = true;
+                        }
+                        if ui.checkbox(&mut self.show_right, "Right panel").changed() {
+                            self.settings.show_right = self.show_right;
+                            self.settings_dirty = true;
+                        }
+                        if ui.checkbox(&mut self.show_bottom, "Bottom panel").changed() {
+                            self.settings.show_bottom = self.show_bottom;
+                            self.settings_dirty = true;
+                        }
                         if ui.checkbox(&mut self.settings.show_stats, "Viewport stats").changed() {
                             self.settings_dirty = true;
                         }
@@ -772,6 +1384,7 @@ impl MiroApp {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.selectable_value(&mut self.left_tab, LeftTab::Scene, "Scene");
+                            ui.selectable_value(&mut self.left_tab, LeftTab::Config, "Build");
                             ui.selectable_value(&mut self.left_tab, LeftTab::Library, "Library");
                             ui.selectable_value(&mut self.left_tab, LeftTab::Notes, "Notes");
                         });
@@ -870,12 +1483,54 @@ impl MiroApp {
                                         ui.monospace(format!("{gem_ct:.2} ct"));
                                     });
                                 }
+                                if let Some(inner_d) = estimate_ring_inner_diameter_mm(&self.scene) {
+                                    let us = inner_diameter_mm_to_us_size(inner_d);
+                                    let uk = inner_diameter_mm_to_uk_size(inner_d);
+                                    let eu = inner_diameter_mm_to_eu_size(inner_d);
+                                    let in_sz = inner_diameter_mm_to_in_size(inner_d);
+                                    property_row(ui, palette, "Inner dia.", |ui| {
+                                        ui.monospace(format!("{inner_d:.2} mm"));
+                                    });
+                                    property_row(ui, palette, "Est. size", |ui| {
+                                        ui.monospace(format!("US {us:.1} · UK {uk}"));
+                                    });
+                                    property_row(ui, palette, "", |ui| {
+                                        ui.monospace(format!("EU {eu:.1} · IN {in_sz}"));
+                                    });
+                                }
+                            }
+                            LeftTab::Config => {
+                                let cfg_act = draw_configurator_panel(
+                                    ui,
+                                    palette,
+                                    &mut self.config_mode,
+                                    &mut self.ring_params,
+                                    &mut self.band_params,
+                                    &self.metal_presets,
+                                    &self.gem_presets,
+                                );
+                                if cfg_act.rebuild {
+                                    actions.rebuild_piece = true;
+                                }
+                                if cfg_act.export_stl {
+                                    actions.export_stl = true;
+                                }
+                                if cfg_act.export_csv {
+                                    actions.export_csv = true;
+                                }
+                                if cfg_act.import_profile {
+                                    actions.import_profile = true;
+                                }
+                                if cfg_act.clear_profile {
+                                    self.band_params.custom_profile_pts = None;
+                                    actions.rebuild_piece = true;
+                                }
                             }
                             LeftTab::Library => {
                                 ui.horizontal(|ui| {
                                     let resp = ui.add(
                                         egui::TextEdit::singleline(&mut self.library_search)
-                                            .hint_text("Search models")
+                                            .hint_text("Search models or tags")
                                             .desired_width(140.0),
                                     );
                                     if resp.changed() {
@@ -905,54 +1560,124 @@ impl MiroApp {
                                         .color(palette.text_muted),
                                     );
                                 } else {
-                                    for entry in &self.library_entries {
-                                        ui.group(|ui| {
-                                            ui.horizontal(|ui| {
-                                                if ui
-                                                    .selectable_label(false, &entry.title)
-                                                    .clicked()
-                                                {
-                                                    actions.import_path =
-                                                        Some(PathBuf::from(&entry.source_path));
-                                                }
-                                            });
-                                            ui.horizontal(|ui| {
-                                                if ui
-                                                    .small_button(if entry.favorite {
-                                                        "Unfav"
-                                                    } else {
-                                                        "Fav"
+                                    let cell_w = ((ui.available_width() - SPACE_SM) * 0.5).max(80.0);
+                                    egui::Grid::new("miro_library_grid")
+                                        .num_columns(2)
+                                        .spacing([SPACE_SM, SPACE_SM])
+                                        .show(ui, |ui| {
+                                            for (idx, entry) in self.library_entries.iter().enumerate() {
+                                                let is_active = self.active_library_id == Some(entry.id);
+                                                let bg = if is_active {
+                                                    palette.selection_bg
+                                                } else {
+                                                    palette.surface
+                                                };
+                                                let border = if is_active {
+                                                    palette.accent
+                                                } else {
+                                                    palette.border
+                                                };
+                                                let resp = egui::Frame::NONE
+                                                    .fill(bg)
+                                                    .stroke(egui::Stroke::new(1.0, border))
+                                                    .corner_radius(egui::CornerRadius::same(ui::theme::RADIUS))
+                                                    .inner_margin(egui::Margin::same(SPACE_XS as i8))
+                                                    .show(ui, |ui| {
+                                                        ui.set_width(cell_w - SPACE_SM);
+                                                        let img_size = egui::vec2(cell_w - SPACE_SM, (cell_w - SPACE_SM) * 0.78);
+                                                        if let Some(tex) = self.library_thumbs.get(&entry.id) {
+                                                            ui.image((tex.id(), img_size));
+                                                        } else {
+                                                            let (r, _) = ui.allocate_exact_size(img_size, egui::Sense::hover());
+                                                            ui.painter().rect_filled(r, egui::CornerRadius::same(ui::theme::RADIUS), palette.canvas);
+                                                        }
+                                                        let label = if entry.favorite {
+                                                            format!("{} (fav)", entry.title)
+                                                        } else {
+                                                            entry.title.clone()
+                                                        };
+                                                        if ui.selectable_label(is_active, label).clicked() {
+                                                            actions.open_library = Some((
+                                                                entry.id,
+                                                                PathBuf::from(&entry.source_path),
+                                                                entry.config_json.clone(),
+                                                            ));
+                                                        }
+                                                        if !entry.tags.is_empty() {
+                                                            ui.label(
+                                                                egui::RichText::new(&entry.tags)
+                                                                    .small()
+                                                                    .color(palette.text_muted),
+                                                            );
+                                                        }
+                                                        ui.label(
+                                                            egui::RichText::new(format_date(entry.created_at))
+                                                                .small()
+                                                                .color(palette.text_muted),
+                                                        );
                                                     })
-                                                    .clicked()
-                                                {
-                                                    actions.lib_fav =
-                                                        Some((entry.id, !entry.favorite));
-                                                }
-                                                if ui.small_button("Dup").clicked() {
-                                                    actions.lib_dup = Some(entry.id);
-                                                }
-                                                if ui.small_button("Rename").clicked() {
-                                                    self.library_rename_id = Some(entry.id);
-                                                    self.library_rename_text =
-                                                        entry.title.clone();
-                                                }
-                                                if ui.small_button("Delete").clicked() {
-                                                    actions.lib_delete = Some(entry.id);
-                                                }
-                                            });
-                                            if self.library_rename_id == Some(entry.id) {
-                                                ui.horizontal(|ui| {
-                                                    ui.text_edit_singleline(
-                                                        &mut self.library_rename_text,
-                                                    );
-                                                    if ui.small_button("Save").clicked() {
-                                                        actions.lib_rename = Some((
+                                                    .response;
+                                                resp.context_menu(|ui| {
+                                                    if ui.button("Open").clicked() {
+                                                        actions.open_library = Some((
                                                             entry.id,
-                                                            self.library_rename_text.clone(),
+                                                            PathBuf::from(&entry.source_path),
+                                                            entry.config_json.clone(),
                                                         ));
-                                                        self.library_rename_id = None;
+                                                        ui.close();
+                                                    }
+                                                    if ui
+                                                        .button(if entry.favorite { "Unfavorite" } else { "Favorite" })
+                                                        .clicked()
+                                                    {
+                                                        actions.lib_fav = Some((entry.id, !entry.favorite));
+                                                        ui.close();
+                                                    }
+                                                    if ui.button("Duplicate").clicked() {
+                                                        actions.lib_dup = Some(entry.id);
+                                                        ui.close();
+                                                    }
+                                                    if ui.button("Rename").clicked() {
+                                                        self.library_rename_id = Some(entry.id);
+                                                        self.library_rename_text = entry.title.clone();
+                                                        ui.close();
+                                                    }
+                                                    if ui.button("Edit tags").clicked() {
+                                                        self.library_tags_id = Some(entry.id);
+                                                        self.library_tags_text = entry.tags.clone();
+                                                        ui.close();
+                                                    }
+                                                    ui.separator();
+                                                    if ui.button("Delete").clicked() {
+                                                        actions.lib_delete = Some(entry.id);
+                                                        ui.close();
                                                     }
                                                 });
+                                                if idx % 2 == 1 {
+                                                    ui.end_row();
+                                                }
+                                            }
+                                        });
+
+                                    if let Some(rid) = self.library_rename_id {
+                                        ui.separator();
+                                        ui.horizontal(|ui| {
+                                            ui.text_edit_singleline(&mut self.library_rename_text);
+                                            if ui.small_button("Save name").clicked() {
+                                                actions.lib_rename =
+                                                    Some((rid, self.library_rename_text.clone()));
+                                                self.library_rename_id = None;
+                                            }
+                                        });
+                                    }
+                                    if let Some(tid) = self.library_tags_id {
+                                        ui.separator();
+                                        ui.horizontal(|ui| {
+                                            ui.text_edit_singleline(&mut self.library_tags_text);
+                                            if ui.small_button("Save tags").clicked() {
+                                                actions.lib_tags =
+                                                    Some((tid, self.library_tags_text.clone()));
+                                                self.library_tags_id = None;
                                             }
                                         });
                                     }
@@ -982,13 +1707,41 @@ impl MiroApp {
                                     );
                                 } else {
                                     for ann in &self.annotations {
-                                        if ui
-                                            .selectable_label(false, format!("#{} · {}", ann.id, ann.text))
-                                            .on_hover_text(format!("Mesh: {}", ann.mesh_id))
-                                            .clicked()
-                                        {
-                                            actions.fly_to = Some(ann.clone());
-                                        }
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .selectable_label(
+                                                    false,
+                                                    format!("#{} · {}", ann.id, ann.text),
+                                                )
+                                                .on_hover_text(format!(
+                                                    "{} · {} · mesh {}",
+                                                    ann.author,
+                                                    format_date(ann.timestamp),
+                                                    ann.mesh_id
+                                                ))
+                                                .clicked()
+                                            {
+                                                actions.fly_to = Some(ann.clone());
+                                            }
+                                            if ui.small_button("Edit").clicked() {
+                                                self.editing_note_id = Some(ann.id);
+                                                self.editing_note_text = ann.text.clone();
+                                            }
+                                            if ui.small_button("Del").clicked() {
+                                                actions.delete_note = Some(ann.id);
+                                            }
+                                        });
+                                    }
+                                    if let Some(eid) = self.editing_note_id {
+                                        ui.separator();
+                                        ui.horizontal(|ui| {
+                                            ui.text_edit_singleline(&mut self.editing_note_text);
+                                            if ui.small_button("Save").clicked() {
+                                                actions.edit_note =
+                                                    Some((eid, self.editing_note_text.clone()));
+                                                self.editing_note_id = None;
+                                            }
+                                        });
                                     }
                                 }
                             }
@@ -1042,6 +1795,22 @@ impl MiroApp {
 
                                     let mut edited = mat.clone();
                                     let mut changed = false;
+                                    property_row(ui, palette, "Color", |ui| {
+                                        let mut srgb = [
+                                            linear_to_srgb_f32(edited.color[0]),
+                                            linear_to_srgb_f32(edited.color[1]),
+                                            linear_to_srgb_f32(edited.color[2]),
+                                        ];
+                                        if ui.color_edit_button_rgb(&mut srgb).changed() {
+                                            edited.color = [
+                                                srgb_to_linear_f32(srgb[0]),
+                                                srgb_to_linear_f32(srgb[1]),
+                                                srgb_to_linear_f32(srgb[2]),
+                                            ];
+                                            edited.name = "Custom".into();
+                                            changed = true;
+                                        }
+                                    });
                                     if edited.kind == MaterialKind::Metal {
                                         property_row(ui, palette, "Finish", |ui| {
                                             egui::ComboBox::from_id_salt("miro_finish_combo")
@@ -1190,6 +1959,21 @@ impl MiroApp {
                             {
                                 env_changed = true;
                             }
+                            ui.horizontal(|ui| {
+                                if ui.button("Load HDRI...").clicked() {
+                                    actions.load_hdri = true;
+                                }
+                                if self.custom_hdri_label.is_some() && ui.button("Clear HDRI").clicked() {
+                                    actions.clear_hdri = true;
+                                }
+                            });
+                            if let Some(name) = &self.custom_hdri_label {
+                                ui.label(
+                                    egui::RichText::new(format!("HDRI: {name}"))
+                                        .small()
+                                        .color(palette.text_muted),
+                                );
+                            }
                             if env_changed {
                                 actions
                                     .prev_state
@@ -1268,10 +2052,77 @@ impl MiroApp {
                                     });
                             }
                             BottomTab::Queue => {
-                                ui.label(
-                                    egui::RichText::new("No batch jobs queued.")
-                                        .color(palette.text_muted),
-                                );
+                                ui.horizontal(|ui| {
+                                    if ui.small_button("Add 5 angles").clicked() {
+                                        actions.batch_add_angles = true;
+                                    }
+                                    if !self.batch_running {
+                                        if ui.small_button("Start").clicked() {
+                                            actions.batch_start = true;
+                                        }
+                                    } else {
+                                        let paused = self.batch_control.paused.load(Ordering::Relaxed);
+                                        if ui
+                                            .small_button(if paused { "Resume" } else { "Pause" })
+                                            .clicked()
+                                        {
+                                            self.batch_control
+                                                .paused
+                                                .store(!paused, Ordering::Relaxed);
+                                        }
+                                        if ui.small_button("Cancel").clicked() {
+                                            self.batch_control
+                                                .cancel
+                                                .store(true, Ordering::Relaxed);
+                                        }
+                                    }
+                                    if ui.small_button("Dry run").clicked() {
+                                        actions.batch_dry_run = true;
+                                    }
+                                    if ui.small_button("Load saved").clicked() {
+                                        actions.batch_resume = true;
+                                    }
+                                    if ui.small_button("Clear done").clicked() {
+                                        actions.batch_clear_done = true;
+                                    }
+                                    ui.checkbox(&mut self.batch_skip_existing, "Skip existing");
+                                    ui.checkbox(&mut self.batch_overnight, "Overnight");
+                                });
+                                ui.separator();
+                                if self.batch_jobs.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new("No batch jobs queued. Click Add 5 angles to queue the current model.")
+                                            .color(palette.text_muted),
+                                    );
+                                } else {
+                                    egui::ScrollArea::vertical().show(ui, |ui| {
+                                        for job in &self.batch_jobs {
+                                            let (st, prog) = self
+                                                .batch_states
+                                                .get(&job.id)
+                                                .cloned()
+                                                .unwrap_or((JobState::Waiting, 0.0));
+                                            ui.horizontal(|ui| {
+                                                ui.monospace(&job.id);
+                                                ui.label(format!(
+                                                    "{} · {} · {}x{}",
+                                                    job.project_name,
+                                                    job.angle.slug(),
+                                                    job.width,
+                                                    job.height
+                                                ));
+                                                ui.add(
+                                                    egui::ProgressBar::new(prog)
+                                                        .desired_width(120.0),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(st.display_text())
+                                                        .color(palette.text_muted),
+                                                );
+                                            });
+                                        }
+                                    });
+                                }
                             }
                         }
                     });
@@ -1336,6 +2187,35 @@ impl MiroApp {
 
                     draw_orientation_gizmo(ui, rect, self.camera.yaw, self.camera.pitch);
 
+                    // Project 3D annotation pin markers over the viewport.
+                    for ann in &self.annotations {
+                        if let Some([u, v]) = self
+                            .camera
+                            .world_to_viewport(self.viewport_aspect, glam::Vec3::from_array(ann.position))
+                        {
+                            if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
+                                let p = egui::pos2(
+                                    rect.left() + u * rect.width(),
+                                    rect.top() + v * rect.height(),
+                                );
+                                let pin_rect = egui::Rect::from_center_size(p, egui::vec2(18.0, 18.0));
+                                let resp = ui.allocate_rect(pin_rect, egui::Sense::click());
+                                ui.painter().circle_filled(p, 8.5, palette.accent);
+                                ui.painter().circle_stroke(p, 8.5, egui::Stroke::new(1.0, palette.canvas));
+                                ui.painter().text(
+                                    p,
+                                    egui::Align2::CENTER_CENTER,
+                                    format!("{}", ann.id),
+                                    egui::FontId::monospace(10.0),
+                                    palette.canvas,
+                                );
+                                if resp.on_hover_text(format!("{} ({})", ann.text, ann.author)).clicked() {
+                                    actions.fly_to = Some(ann.clone());
+                                }
+                            }
+                        }
+                    }
+
                     if self.settings.show_stats {
                         let fps = if self.frame_ms_avg > 0.0 {
                             1000.0 / self.frame_ms_avg
@@ -1361,16 +2241,94 @@ impl MiroApp {
                     }
                 });
 
-            // Import modal
+            // Import modal (native dialog button + built-in fallback file browser)
             if self.show_import_dialog {
                 egui::Window::new("Import model")
                     .collapsible(false)
-                    .resizable(false)
+                    .resizable(true)
+                    .default_width(420.0)
                     .show(ui.ctx(), |ui| {
                         ui.label("Supported formats: .glb, .gltf, .obj, .stl, .ply (or drag onto window).");
                         ui.add_space(SPACE_XS);
+                        ui.horizontal(|ui| {
+                            if ui.small_button("Up").clicked() {
+                                if let Some(parent) = self.import_browse_dir.parent() {
+                                    self.import_browse_dir = parent.to_path_buf();
+                                }
+                            }
+                            if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+                                if ui.small_button("Home").clicked() {
+                                    self.import_browse_dir = home.clone();
+                                }
+                                let docs = home.join("Documents");
+                                if docs.is_dir() && ui.small_button("Documents").clicked() {
+                                    self.import_browse_dir = docs;
+                                }
+                                let dl = home.join("Downloads");
+                                if dl.is_dir() && ui.small_button("Downloads").clicked() {
+                                    self.import_browse_dir = dl;
+                                }
+                            }
+                        });
+                        ui.label(
+                            egui::RichText::new(self.import_browse_dir.display().to_string())
+                                .small()
+                                .color(palette.text_muted),
+                        );
+                        egui::ScrollArea::vertical()
+                            .max_height(180.0)
+                            .show(ui, |ui| {
+                                if let Ok(rd) = std::fs::read_dir(&self.import_browse_dir) {
+                                    let mut dirs = Vec::new();
+                                    let mut files = Vec::new();
+                                    for entry in rd.flatten() {
+                                        let p = entry.path();
+                                        let name = entry.file_name().to_string_lossy().into_owned();
+                                        if name.starts_with('.') {
+                                            continue;
+                                        }
+                                        if p.is_dir() {
+                                            dirs.push((name, p));
+                                        } else {
+                                            let ext = p
+                                                .extension()
+                                                .and_then(|e| e.to_str())
+                                                .map(|s| s.to_ascii_lowercase());
+                                            if matches!(
+                                                ext.as_deref(),
+                                                Some("glb" | "gltf" | "obj" | "stl" | "ply")
+                                            ) {
+                                                files.push((name, p));
+                                            }
+                                        }
+                                    }
+                                    dirs.sort_by_key(|a| a.0.to_lowercase());
+                                    files.sort_by_key(|a| a.0.to_lowercase());
+                                    for (name, p) in dirs {
+                                        if ui.selectable_label(false, format!("[dir] {name}")).clicked() {
+                                            self.import_browse_dir = p;
+                                        }
+                                    }
+                                    for (name, p) in files {
+                                        if ui.selectable_label(false, name).clicked() {
+                                            actions.import_path = Some(p);
+                                            self.show_import_dialog = false;
+                                        }
+                                    }
+                                }
+                            });
+                        ui.add_space(SPACE_XS);
                         ui.text_edit_singleline(&mut self.import_path_input);
                         ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(
+                                    self.pending_picker.is_none(),
+                                    egui::Button::new("System browse..."),
+                                )
+                                .clicked()
+                            {
+                                actions.browse_import = true;
+                            }
                             if ui.button("Import").clicked() && !self.import_path_input.trim().is_empty() {
                                 actions.import_path =
                                     Some(PathBuf::from(self.import_path_input.trim()));
@@ -1438,6 +2396,16 @@ impl MiroApp {
                         });
                         property_row(ui, palette, "Type", |ui| {
                             ui.label(&adapter.device_type);
+                        });
+                        section_header(ui, palette, "Interface");
+                        if labeled_slider(ui, palette, "UI scale", &mut self.settings.ui_scale, 0.75..=1.75, "x").changed() {
+                            self.egui_ctx.set_zoom_factor(self.settings.ui_scale);
+                            self.settings_dirty = true;
+                        }
+                        property_row(ui, palette, "Author", |ui| {
+                            if ui.text_edit_singleline(&mut self.settings.author_name).changed() {
+                                self.settings_dirty = true;
+                            }
                         });
                         section_header(ui, palette, "Cache");
                         if let Some(store) = self.store.as_ref() {
@@ -1599,13 +2567,14 @@ impl MiroApp {
             self.commit_edit(prev);
         }
         if let Some((mesh_id, new_role)) = actions.role_change {
+            let prev = self.state.clone();
             if let Some(mesh) = self.scene.meshes.iter_mut().find(|m| m.id == mesh_id) {
                 mesh.role = new_role;
             }
-            let prev = self.state.clone();
+            self.state.roles.insert(mesh_id.clone(), new_role);
             let preset = match new_role {
-                MeshRole::Gem => find_default_preset("diamond"),
-                _ => find_default_preset("yellow_gold_18k"),
+                MeshRole::Gem => find_preset("diamond", &self.metal_presets, &self.gem_presets),
+                _ => find_preset("yellow_gold_18k", &self.metal_presets, &self.gem_presets),
             };
             if let Some(p) = preset {
                 self.state.materials.insert(mesh_id, p);
@@ -1618,11 +2587,16 @@ impl MiroApp {
                 self.selected_mesh_id = Some(hit.mesh_id.clone());
                 self.needs_material_sync = true;
                 if self.pin_comment_mode {
-                    let id = (self.annotations.len() as u64) + 1;
+                    let id = self.annotations.iter().map(|a| a.id).max().unwrap_or(0) + 1;
                     let text = if self.new_note_text.trim().is_empty() {
                         format!("Note on {}", hit.mesh_id)
                     } else {
                         self.new_note_text.trim().to_string()
+                    };
+                    let author = if self.settings.author_name.trim().is_empty() {
+                        "local".into()
+                    } else {
+                        self.settings.author_name.trim().to_string()
                     };
                     self.annotations.push(Annotation {
                         id,
@@ -1633,14 +2607,25 @@ impl MiroApp {
                         camera_pitch: self.camera.pitch,
                         camera_distance: self.camera.distance,
                         camera_target: self.camera.target.to_array(),
-                        author: "local".into(),
+                        author,
                         timestamp: unix_now(),
                         text,
                     });
                     self.new_note_text.clear();
                     self.pin_comment_mode = false;
+                    self.persist_active_annotations();
                 }
             }
+        }
+        if let Some((id, text)) = actions.edit_note {
+            if let Some(ann) = self.annotations.iter_mut().find(|a| a.id == id) {
+                ann.text = text;
+            }
+            self.persist_active_annotations();
+        }
+        if let Some(id) = actions.delete_note {
+            self.annotations.retain(|a| a.id != id);
+            self.persist_active_annotations();
         }
         if let Some(ann) = actions.fly_to {
             self.camera.goal_yaw = ann.camera_yaw;
@@ -1656,10 +2641,21 @@ impl MiroApp {
         if let Some(idx) = actions.apply_variant {
             if let Some(var) = self.variants.get(idx).cloned() {
                 let prev = self.state.clone();
+                let from = self.state.materials.clone();
                 for a in var.assignments {
-                    if let Some(p) = find_default_preset(&a.material_preset_id) {
+                    if let Some(p) =
+                        find_preset(&a.material_preset_id, &self.metal_presets, &self.gem_presets)
+                    {
                         self.state.materials.insert(a.mesh_id, p);
                     }
+                }
+                if !platform::prefers_reduced_motion() {
+                    self.variant_transition = Some(VariantTransition {
+                        from,
+                        to: self.state.materials.clone(),
+                        start: Instant::now(),
+                        duration_sec: 0.14,
+                    });
                 }
                 self.commit_edit(prev);
             }
@@ -1668,6 +2664,58 @@ impl MiroApp {
             if idx < self.variants.len() {
                 self.variants.remove(idx);
             }
+        }
+        if actions.rebuild_piece {
+            self.rebuild_configured_piece();
+        }
+        if actions.browse_import {
+            self.begin_open_picker(PickerAction::ImportModel, "Import 3D model");
+        }
+        if actions.export_stl {
+            self.begin_save_picker(PickerAction::ExportStl, "Export STL", "model.stl");
+        }
+        if actions.export_csv {
+            self.begin_save_picker(PickerAction::ExportCsv, "Export stone list CSV", "stones.csv");
+        }
+        if actions.import_profile {
+            self.begin_open_picker(PickerAction::ImportProfile, "Import SVG or DXF profile");
+        }
+        if actions.batch_add_angles {
+            self.enqueue_multi_angle_batch();
+        }
+        if actions.batch_start {
+            self.start_batch();
+        }
+        if actions.batch_dry_run {
+            let est = estimate_batch(&self.batch_jobs);
+            self.log(format!(
+                "Batch dry run: {} job(s), est. {:.1}s, est. {:.1} MiB",
+                est.job_count,
+                est.estimated_seconds,
+                est.estimated_bytes as f64 / (1024.0 * 1024.0)
+            ));
+        }
+        if actions.batch_resume {
+            self.resume_persisted_batch();
+        }
+        if actions.batch_clear_done {
+            self.batch_jobs.retain(|j| {
+                !matches!(
+                    self.batch_states.get(&j.id).map(|(s, _)| s),
+                    Some(JobState::Done | JobState::Skipped)
+                )
+            });
+            if let Some(store) = self.store.as_ref() {
+                let _ = store.clear_batch_jobs(true);
+            }
+        }
+        if actions.load_hdri {
+            self.begin_open_picker(PickerAction::LoadHdri, "Load HDRI environment (.hdr)");
+        }
+        if actions.clear_hdri {
+            self.renderer.clear_custom_hdri();
+            self.custom_hdri_label = None;
+            self.log("Cleared custom HDRI; using studio preset.");
         }
         if actions.reset_layout {
             self.reset_layout();
@@ -1706,11 +2754,7 @@ impl MiroApp {
             self.export_turntable();
         }
         if actions.export_glb {
-            let out = PathBuf::from("exports/model.glb");
-            match export_glb(&out, &self.scene, &self.state.materials) {
-                Ok(()) => self.log(format!("Exported {}", out.display())),
-                Err(err) => self.log(format!("GLB export failed: {err}")),
-            }
+            self.begin_save_picker(PickerAction::ExportGlb, "Export GLB", "model.glb");
         }
         if actions.export_showcase {
             let out = PathBuf::from("exports/showcase");
@@ -1721,54 +2765,27 @@ impl MiroApp {
             }
         }
         if actions.save_config {
-            let out = PathBuf::from("exports/miro-config.json");
-            let _ = std::fs::create_dir_all("exports");
-            match serde_json::to_string_pretty(&self.build_project_config())
-                .map_err(|e| e.to_string())
-                .and_then(|j| std::fs::write(&out, j).map_err(|e| e.to_string()))
-            {
-                Ok(()) => self.log(format!("Saved {}", out.display())),
-                Err(err) => self.log(format!("Save config failed: {err}")),
-            }
+            self.begin_save_picker(PickerAction::SaveConfig, "Save config JSON", "miro-config.json");
         }
         if actions.load_config {
-            let path = PathBuf::from("exports/miro-config.json");
-            match std::fs::read_to_string(&path)
-                .map_err(|e| e.to_string())
-                .and_then(|s| serde_json::from_str::<ProjectConfig>(&s).map_err(|e| e.to_string()))
-            {
-                Ok(cfg) => self.apply_project_config(cfg),
-                Err(err) => self.log(format!("Load config failed ({}): {err}", path.display())),
-            }
+            self.begin_open_picker(PickerAction::LoadConfig, "Load config JSON");
         }
         if actions.save_notes {
-            let out = PathBuf::from("exports/annotations.json");
-            let _ = std::fs::create_dir_all("exports");
-            match serde_json::to_string_pretty(&self.annotations)
-                .map_err(|e| e.to_string())
-                .and_then(|j| std::fs::write(&out, j).map_err(|e| e.to_string()))
-            {
-                Ok(()) => self.log(format!("Saved {}", out.display())),
-                Err(err) => self.log(format!("Save notes failed: {err}")),
-            }
+            self.begin_save_picker(PickerAction::SaveNotes, "Save annotations JSON", "annotations.json");
         }
         if actions.load_notes {
-            let path = PathBuf::from("exports/annotations.json");
-            match std::fs::read_to_string(&path)
-                .map_err(|e| e.to_string())
-                .and_then(|s| serde_json::from_str::<Vec<Annotation>>(&s).map_err(|e| e.to_string()))
-            {
-                Ok(notes) => {
-                    self.annotations = notes;
-                    self.log(format!("Loaded {} annotations.", self.annotations.len()));
-                }
-                Err(err) => self.log(format!("Load notes failed ({}): {err}", path.display())),
-            }
+            self.begin_open_picker(PickerAction::LoadNotes, "Load annotations JSON");
         }
-        if let Some(p) = actions.import_path {
+        if let Some((id, path, cfg_json)) = actions.open_library {
+            self.pending_open_config = Some((id, cfg_json));
+            self.start_import(path);
+        } else if let Some(p) = actions.import_path {
+            self.pending_open_config = None;
             self.start_import(p);
         }
         let mut pending_logs: Vec<String> = Vec::new();
+        let mut deferred_backup = false;
+        let mut deferred_restore = false;
         if let Some(store) = self.store.as_ref() {
             if let Some((id, fav)) = actions.lib_fav {
                 let _ = store.set_favorite(id, fav);
@@ -1782,26 +2799,24 @@ impl MiroApp {
                 let _ = store.rename_model(id, &title);
                 self.library_dirty = true;
             }
+            if let Some((id, tags)) = actions.lib_tags {
+                let _ = store.update_model_tags(id, &tags);
+                self.library_dirty = true;
+            }
             if let Some(id) = actions.lib_delete {
                 let _ = store.delete_model(id);
+                self.library_thumbs.remove(&id);
+                let _ = std::fs::remove_file(self.cache_dir.join(format!("thumbs/{id}.png")));
+                if self.active_library_id == Some(id) {
+                    self.active_library_id = None;
+                }
                 self.library_dirty = true;
             }
             if actions.backup_library {
-                let out = self.data_dir.join("library-backup.zip");
-                match store.export_backup_zip(&out) {
-                    Ok(()) => pending_logs.push(format!("Backed up library to {}", out.display())),
-                    Err(err) => pending_logs.push(format!("Backup failed: {err}")),
-                }
+                deferred_backup = true;
             }
             if actions.restore_library {
-                let path = self.data_dir.join("library-backup.zip");
-                match store.import_backup_zip(&path) {
-                    Ok(n) => {
-                        self.library_dirty = true;
-                        pending_logs.push(format!("Restored {n} entries from {}", path.display()));
-                    }
-                    Err(err) => pending_logs.push(format!("Restore failed: {err}")),
-                }
+                deferred_restore = true;
             }
             if actions.clear_cache {
                 match store.clear_cache(&self.cache_dir) {
@@ -1809,6 +2824,12 @@ impl MiroApp {
                     Err(err) => pending_logs.push(format!("Clear cache failed: {err}")),
                 }
             }
+        }
+        if deferred_backup {
+            self.begin_save_picker(PickerAction::BackupLibrary, "Backup library", "library-backup.zip");
+        }
+        if deferred_restore {
+            self.begin_open_picker(PickerAction::RestoreLibrary, "Restore library backup");
         }
         for line in pending_logs {
             self.log(line);
@@ -1822,9 +2843,23 @@ struct DeferredActions {
     role_change: Option<(String, MeshRole)>,
     viewport_click: Option<(f32, f32)>,
     fly_to: Option<Annotation>,
+    edit_note: Option<(u64, String)>,
+    delete_note: Option<u64>,
     save_variant: Option<String>,
     apply_variant: Option<usize>,
     delete_variant: Option<usize>,
+    load_hdri: bool,
+    clear_hdri: bool,
+    browse_import: bool,
+    rebuild_piece: bool,
+    export_stl: bool,
+    export_csv: bool,
+    import_profile: bool,
+    batch_add_angles: bool,
+    batch_start: bool,
+    batch_dry_run: bool,
+    batch_resume: bool,
+    batch_clear_done: bool,
     reset_layout: bool,
     toggle_theme: bool,
     focus: bool,
@@ -1840,18 +2875,24 @@ struct DeferredActions {
     save_notes: bool,
     load_notes: bool,
     import_path: Option<PathBuf>,
+    open_library: Option<(i64, PathBuf, String)>,
     lib_fav: Option<(i64, bool)>,
     lib_dup: Option<i64>,
     lib_rename: Option<(i64, String)>,
+    lib_tags: Option<(i64, String)>,
     lib_delete: Option<i64>,
     backup_library: bool,
     restore_library: bool,
     clear_cache: bool,
 }
 
-fn default_materials_for_scene(scene: &Scene) -> HashMap<String, MaterialPreset> {
-    let default_metal = find_default_preset("yellow_gold_18k").expect("yellow gold preset");
-    let default_gem = find_default_preset("diamond").expect("diamond preset");
+fn default_materials_for_scene(
+    scene: &Scene,
+    metals: &[MaterialPreset],
+    gems: &[MaterialPreset],
+) -> HashMap<String, MaterialPreset> {
+    let default_metal = find_preset("yellow_gold_18k", metals, gems).expect("yellow gold preset");
+    let default_gem = find_preset("diamond", metals, gems).expect("diamond preset");
     let mut materials = HashMap::new();
     for mesh in &scene.meshes {
         let p = match mesh.role {
@@ -1861,6 +2902,76 @@ fn default_materials_for_scene(scene: &Scene) -> HashMap<String, MaterialPreset>
         materials.insert(mesh.id.clone(), p);
     }
     materials
+}
+
+fn roles_for_scene(scene: &Scene) -> HashMap<String, MeshRole> {
+    scene
+        .meshes
+        .iter()
+        .map(|m| (m.id.clone(), m.role))
+        .collect()
+}
+
+fn linear_to_srgb_f32(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+fn srgb_to_linear_f32(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn format_date(unix_secs: u64) -> String {
+    // Civil date from Unix epoch (Howard Hinnant's algorithm, no extra crate).
+    let days = (unix_secs / 86_400) as i64;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+fn load_optional_bundled_font(ctx: &egui::Context) {
+    let dir = Path::new("assets/fonts");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase());
+        if matches!(ext.as_deref(), Some("ttf") | Some("otf")) {
+            if let Ok(bytes) = std::fs::read(&p) {
+                let mut fonts = egui::FontDefinitions::default();
+                fonts.font_data.insert(
+                    "miro_ui".into(),
+                    std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+                );
+                if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+                    fam.insert(0, "miro_ui".into());
+                }
+                ctx.set_fonts(fonts);
+                break;
+            }
+        }
+    }
 }
 
 fn unix_now() -> u64 {
@@ -1933,8 +3044,16 @@ impl ApplicationHandler for AppRunner {
             }
             WindowEvent::RedrawRequested => {
                 app.render_frame();
+                if app.quit_requested {
+                    app.save_settings_if_dirty();
+                    event_loop.exit();
+                    return;
+                }
                 if app.camera.auto_rotate
                     || app.pending_load.is_some()
+                    || app.pending_picker.is_some()
+                    || app.variant_transition.is_some()
+                    || app.batch_running
                     || app.renderer.accum_samples() < app.settings.quality.max_accumulation_samples()
                 {
                     app.window.request_redraw();

@@ -72,6 +72,20 @@ impl CameraState {
         self.proj_matrix(aspect) * self.view_matrix()
     }
 
+    /// Project a world-space point into normalized `[0, 1]` viewport coordinates
+    /// (top-left origin, matching egui). Returns `None` if behind the camera.
+    pub fn world_to_viewport(&self, aspect: f32, world_pos: Vec3) -> Option<[f32; 2]> {
+        let clip = self.view_proj(aspect) * world_pos.extend(1.0);
+        if clip.w <= 1e-4 {
+            return None;
+        }
+        let ndc = clip.truncate() / clip.w;
+        if ndc.z < 0.0 || ndc.z > 1.0 {
+            return None;
+        }
+        Some([(ndc.x + 1.0) * 0.5, (1.0 - ndc.y) * 0.5])
+    }
+
     pub fn orbit(&mut self, dx: f32, dy: f32) {
         self.goal_yaw -= dx * 0.008;
         self.goal_pitch = (self.goal_pitch + dy * 0.008).clamp(-1.42, 1.48);

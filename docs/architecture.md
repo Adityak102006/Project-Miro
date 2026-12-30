@@ -25,7 +25,7 @@ miro/
 - `miro-geo` depends only on `miro-core`, `glam`, and `serde`, keeping geometry tests fast.
 - `miro-io`, `miro-render`, `miro-batch`, and `miro-store` depend on `miro-core` and stay decoupled from `egui`/`winit`.
 - `miro-app` wires UI (`egui`), rendering (`miro-render`), IO, storage, geometry, and batch scheduling together, keeping platform-specific APIs in `crates/miro-app/src/platform.rs`.
-- `miro-viewer` depends only on `miro-core` and `miro-render` so exported showcases stay small.
+- `miro-viewer` depends only on `miro-core`, `miro-io`, `miro-render`, and `winit` (no `egui`/`rusqlite`/`zip`) so exported showcases stay small.
 
 ## Feature flags (all OFF by default)
 

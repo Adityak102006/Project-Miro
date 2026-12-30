@@ -1,0 +1,162 @@
+{
+  "metals": [
+    {
+      "id": "yellow_gold_18k",
+      "name": "Yellow gold 18k",
+      "kind": "metal",
+      "color": [1.0, 0.77, 0.34],
+      "roughness": 0.08,
+      "metallic": 1.0,
+      "ior": 1.5,
+      "dispersion": 0.0,
+      "finish": "polished",
+      "density_g_cm3": 15.5
+    },
+    {
+      "id": "rose_gold_18k",
+      "name": "Rose gold 18k",
+      "kind": "metal",
+      "color": [0.95, 0.56, 0.44],
+      "roughness": 0.09,
+      "metallic": 1.0,
+      "ior": 1.5,
+      "dispersion": 0.0,
+      "finish": "polished",
+      "density_g_cm3": 15.1
+    },
+    {
+      "id": "white_gold_18k",
+      "name": "White gold 18k",
+      "kind": "metal",
+      "color": [0.90, 0.89, 0.86],
+      "roughness": 0.07,
+      "metallic": 1.0,
+      "ior": 1.5,
+      "dispersion": 0.0,
+      "finish": "polished",
+      "density_g_cm3": 15.8
+    },
+    {
+      "id": "platinum_950",
+      "name": "Platinum 950",
+      "kind": "metal",
+      "color": [0.85, 0.86, 0.89],
+      "roughness": 0.07,
+      "metallic": 1.0,
+      "ior": 1.5,
+      "dispersion": 0.0,
+      "finish": "polished",
+      "density_g_cm3": 21.4
+    },
+    {
+      "id": "silver_925",
+      "name": "Silver 925",
+      "kind": "metal",
+      "color": [0.96, 0.95, 0.93],
+      "roughness": 0.06,
+      "metallic": 1.0,
+      "ior": 1.5,
+      "dispersion": 0.0,
+      "finish": "polished",
+      "density_g_cm3": 10.4
+    },
+    {
+      "id": "oxidized_rhodium",
+      "name": "Black rhodium",
+      "kind": "metal",
+      "color": [0.16, 0.17, 0.19],
+      "roughness": 0.16,
+      "metallic": 1.0,
+      "ior": 1.5,
+      "dispersion": 0.0,
+      "finish": "polished",
+      "density_g_cm3": 12.4
+    }
+  ],
+  "gems": [
+    {
+      "id": "diamond",
+      "name": "Diamond",
+      "kind": "gem",
+      "color": [0.98, 0.99, 1.0],
+      "roughness": 0.01,
+      "metallic": 0.0,
+      "ior": 2.418,
+      "dispersion": 0.044,
+      "finish": "polished",
+      "density_g_cm3": 3.52
+    },
+    {
+      "id": "ruby",
+      "name": "Ruby",
+      "kind": "gem",
+      "color": [0.85, 0.08, 0.16],
+      "roughness": 0.015,
+      "metallic": 0.0,
+      "ior": 1.77,
+      "dispersion": 0.018,
+      "finish": "polished",
+      "density_g_cm3": 4.0
+    },
+    {
+      "id": "sapphire",
+      "name": "Sapphire",
+      "kind": "gem",
+      "color": [0.09, 0.24, 0.82],
+      "roughness": 0.015,
+      "metallic": 0.0,
+      "ior": 1.77,
+      "dispersion": 0.018,
+      "finish": "polished",
+      "density_g_cm3": 4.0
+    },
+    {
+      "id": "emerald",
+      "name": "Emerald",
+      "kind": "gem",
+      "color": [0.05, 0.62, 0.30],
+      "roughness": 0.025,
+      "metallic": 0.0,
+      "ior": 1.58,
+      "dispersion": 0.014,
+      "finish": "polished",
+      "density_g_cm3": 2.72
+    },
+    {
+      "id": "amethyst",
+      "name": "Amethyst",
+      "kind": "gem",
+      "color": [0.54, 0.22, 0.82],
+      "roughness": 0.02,
+      "metallic": 0.0,
+      "ior": 1.544,
+      "dispersion": 0.013,
+      "finish": "polished",
+      "density_g_cm3": 2.65
+    },
+    {
+      "id": "morganite",
+      "name": "Morganite",
+      "kind": "gem",
+      "color": [0.95, 0.68, 0.64],
+      "roughness": 0.02,
+      "metallic": 0.0,
+      "ior": 1.58,
+      "dispersion": 0.014,
+      "finish": "polished",
+      "density_g_cm3": 2.71
+    },
+    {
+      "id": "citrine",
+      "name": "Citrine",
+      "kind": "gem",
+      "color": [0.95, 0.66, 0.14],
+      "roughness": 0.02,
+      "metallic": 0.0,
+      "ior": 1.544,
+      "dispersion": 0.013,
+      "finish": "polished",
+      "density_g_cm3": 2.65
+    }
+  ]
+}

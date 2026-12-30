@@ -5,9 +5,9 @@ pub mod loaders;
 pub mod normalize;
 pub mod ply;
 
-pub use export::{export_glb, export_showcase_folder};
-pub use loaders::{LoadEvent, load_model, load_model_sync, spawn_load_worker};
-pub use normalize::{detect_mesh_role, normalize_scene};
+pub use export::{export_glb, export_showcase_folder, export_stl, export_stone_csv};
+pub use loaders::{LoadEvent, load_material_presets, load_model, load_model_sync, spawn_load_worker};
+pub use normalize::{compute_tangents, detect_mesh_role, normalize_scene, normalize_scene_with_up};
 
 use thiserror::Error;
 

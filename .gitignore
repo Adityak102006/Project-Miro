@@ -7,3 +7,4 @@ Thumbs.db
 miro-cache/
 *.miro-cache
 renders/
+exports/

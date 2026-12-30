@@ -1,5 +1,6 @@
 //! Multi-format model loaders with worker-thread progress and cancellation.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -9,9 +10,32 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
 use glam::{Mat4, Vec3};
-use miro_core::{MeshData, MeshRole, Scene, Vertex};
+use miro_core::{
+    MaterialPreset, MeshData, MeshRole, Scene, Vertex, default_gem_presets, default_metal_presets,
+};
 
-use crate::{IoError, normalize::normalize_scene, ply::load_ply_mesh};
+use crate::{IoError, normalize::normalize_scene_with_up, ply::load_ply_mesh};
+
+/// Load metal and gem material presets from a JSON file (`{"metals": [...], "gems": [...]}`),
+/// falling back to Miro's built-in defaults if missing or invalid.
+pub fn load_material_presets(path: &Path) -> (Vec<MaterialPreset>, Vec<MaterialPreset>) {
+    let parsed = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<HashMap<String, Vec<MaterialPreset>>>(&s).ok());
+    if let Some(mut map) = parsed {
+        let metals = map
+            .remove("metals")
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(default_metal_presets);
+        let gems = map
+            .remove("gems")
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(default_gem_presets);
+        (metals, gems)
+    } else {
+        (default_metal_presets(), default_gem_presets())
+    }
+}
 
 /// Progress/completion events emitted by background import workers.
 pub enum LoadEvent {
@@ -74,13 +98,17 @@ pub fn load_model(
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
 
+    let mut z_up = false;
     let scene = match ext.as_str() {
         "gltf" | "glb" => load_gltf(path, cancel)?,
-        "obj" => load_obj(path)?,
-        "stl" => load_stl(path)?,
+        "obj" => load_obj(path, cancel)?,
+        "stl" => {
+            z_up = true;
+            load_stl(path, cancel)?
+        }
         "ply" => {
             let name = file_stem(path);
-            Scene::from_meshes(name, vec![load_ply_mesh(path)?])
+            Scene::from_meshes(name, vec![load_ply_mesh(path, cancel)?])
         }
         "3dm" => {
             return Err(IoError::UnsupportedFormat(
@@ -108,7 +136,7 @@ pub fn load_model(
         fraction: 0.75,
         stage: "Normalizing geometry".into(),
     });
-    let normalized = normalize_scene(scene);
+    let normalized = normalize_scene_with_up(scene, z_up);
     if normalized.meshes.is_empty() {
         return Err(IoError::Parse {
             path: path.display().to_string(),
@@ -200,7 +228,7 @@ fn read_gltf_mesh(
         if prim.mode() != gltf::mesh::Mode::Triangles {
             continue;
         }
-        let reader = prim.reader(|buffer| Some(&buffers[buffer.index()]));
+        let reader = prim.reader(|buffer| buffers.get(buffer.index()).map(|b| &b[..]));
         let Some(positions) = reader.read_positions() else {
             continue;
         };
@@ -253,18 +281,22 @@ fn read_gltf_mesh(
     }
 }
 
-fn load_obj(path: &Path) -> Result<Scene, IoError> {
+fn load_obj(path: &Path, cancel: &AtomicBool) -> Result<Scene, IoError> {
     let opts = tobj::LoadOptions {
         triangulate: true,
         single_index: true,
         ..Default::default()
     };
-    let (models, _mats) = tobj::load_obj(path, &opts).map_err(|e| IoError::Parse {
+    let (models, mats_res) = tobj::load_obj(path, &opts).map_err(|e| IoError::Parse {
         path: path.display().to_string(),
         message: e.to_string(),
     })?;
+    let mats = mats_res.unwrap_or_default();
     let mut meshes = Vec::with_capacity(models.len());
     for (i, model) in models.into_iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(IoError::Cancelled);
+        }
         let m = model.mesh;
         let vcount = m.positions.len() / 3;
         let mut vertices = Vec::with_capacity(vcount);
@@ -286,10 +318,33 @@ fn load_obj(path: &Path) -> Result<Scene, IoError> {
                 uv,
             });
         }
+        let mat_name = m
+            .material_id
+            .and_then(|id| mats.get(id))
+            .map(|mat| mat.name.as_str())
+            .unwrap_or("");
+        let role = if !mat_name.is_empty() {
+            let probe = MeshData {
+                id: String::new(),
+                name: mat_name.into(),
+                role: MeshRole::Other,
+                vertices: Vec::new(),
+                indices: Vec::new(),
+                volume_mm3: 0.0,
+            };
+            let by_name = crate::normalize::detect_mesh_role(&model.name, &probe);
+            if by_name == MeshRole::Gem {
+                MeshRole::Gem
+            } else {
+                crate::normalize::detect_mesh_role(mat_name, &probe)
+            }
+        } else {
+            MeshRole::Other
+        };
         meshes.push(MeshData {
             id: format!("mesh_{i}"),
             name: model.name,
-            role: MeshRole::Other,
+            role,
             vertices,
             indices: m.indices,
             volume_mm3: 0.0,
@@ -298,7 +353,7 @@ fn load_obj(path: &Path) -> Result<Scene, IoError> {
     Ok(Scene::from_meshes(file_stem(path), meshes))
 }
 
-fn load_stl(path: &Path) -> Result<Scene, IoError> {
+fn load_stl(path: &Path, cancel: &AtomicBool) -> Result<Scene, IoError> {
     let file = File::open(path).map_err(|e| IoError::Read {
         path: path.display().to_string(),
         message: e.to_string(),
@@ -310,11 +365,19 @@ fn load_stl(path: &Path) -> Result<Scene, IoError> {
     })?;
     let mut vertices = Vec::with_capacity(stl.faces.len() * 3);
     let mut indices = Vec::with_capacity(stl.faces.len() * 3);
-    for face in &stl.faces {
+    for (fi, face) in stl.faces.iter().enumerate() {
+        if fi % 4096 == 0 && cancel.load(Ordering::Relaxed) {
+            return Err(IoError::Cancelled);
+        }
         let n = [face.normal[0], face.normal[1], face.normal[2]];
         let base = vertices.len() as u32;
         for vi in &face.vertices {
-            let p = stl.vertices[*vi];
+            let Some(p) = stl.vertices.get(*vi) else {
+                return Err(IoError::Parse {
+                    path: path.display().to_string(),
+                    message: "STL face references out-of-range vertex index".into(),
+                });
+            };
             vertices.push(Vertex {
                 position: [p[0], p[1], p[2]],
                 normal: n,

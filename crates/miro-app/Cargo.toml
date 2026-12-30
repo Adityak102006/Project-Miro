@@ -27,6 +27,7 @@ egui-wgpu.workspace = true
 egui-winit.workspace = true
 glam.workspace = true
 image.workspace = true
+miro-batch = { path = "../miro-batch" }
 miro-core.workspace = true
 miro-geo.workspace = true
 miro-io.workspace = true

@@ -14,6 +14,7 @@ exr = []
 [dependencies]
 bytemuck.workspace = true
 glam.workspace = true
+image.workspace = true
 miro-core.workspace = true
 thiserror.workspace = true
 wgpu.workspace = true

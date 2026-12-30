@@ -11,6 +11,7 @@ pub use camera::CameraState;
 pub use pick::{PickHit, pick_scene, ray_from_viewport};
 pub use presets::{
     default_gem_presets, default_metal_presets, effective_roughness, find_default_preset,
+    find_preset,
 };
 
 use glam::Vec3;
@@ -115,8 +116,8 @@ impl QualityLevel {
 
     pub fn msaa_samples(self) -> u32 {
         match self {
-            Self::Low => 1,
-            Self::Medium => 2,
+            // WebGPU guarantees [1, 4] MSAA for Rgba16Float without adapter-specific features.
+            Self::Low | Self::Medium => 1,
             Self::High | Self::Ultra => 4,
         }
     }
@@ -200,6 +201,30 @@ pub struct MaterialPreset {
     pub finish: MetalFinish,
     /// Density in g/cm^3 used for weight estimation.
     pub density_g_cm3: Option<f32>,
+}
+
+impl MaterialPreset {
+    /// Linearly interpolate visual material parameters for short variant transitions.
+    pub fn lerp_visual(&self, target: &Self, t: f32) -> Self {
+        let t = t.clamp(0.0, 1.0);
+        let lerp = |a: f32, b: f32| a + (b - a) * t;
+        Self {
+            id: target.id.clone(),
+            name: target.name.clone(),
+            kind: target.kind,
+            color: [
+                lerp(self.color[0], target.color[0]),
+                lerp(self.color[1], target.color[1]),
+                lerp(self.color[2], target.color[2]),
+            ],
+            roughness: lerp(self.roughness, target.roughness),
+            metallic: lerp(self.metallic, target.metallic),
+            ior: lerp(self.ior, target.ior),
+            dispersion: lerp(self.dispersion, target.dispersion),
+            finish: target.finish,
+            density_g_cm3: target.density_g_cm3,
+        }
+    }
 }
 
 /// Versioned per-model configuration persisted as JSON.
